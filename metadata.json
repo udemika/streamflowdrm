@@ -1,0 +1,6 @@
+{
+  "name": "StreamFlow Aria v5.0 — AstraG 2x RAM & Multi-DRM Edition",
+  "description": "IPTV/OTT Media Server with Rust AstraG Dual-Buffer Engine (Zero-Copy Ring + Arc<Bytes> HLS Window), Multi-DRM (Widevine/PlayReady/FairPlay/ClearKey/AES-128), Anti-Stall FFmpeg pipeline, and GitHub release packager.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

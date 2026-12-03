@@ -1,0 +1,251 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+<meta charset="UTF-8">
+<title>StreamFlow Aria — Sign In</title>
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@500&family=Plus+Jakarta+Sans:wght@500;600;700;800&display=swap" rel="stylesheet">
+<style>
+  * { box-sizing: border-box; margin: 0; padding: 0; font-family: 'Google Sans', 'Plus Jakarta Sans', 'Inter', -apple-system, sans-serif; }
+  body {
+    min-height: 100vh; display: flex; flex-direction: column; align-items: center; justify-content: center;
+    position: relative; overflow: hidden; transition: background 0.45s ease, color 0.35s ease;
+  }
+  @keyframes floatSlow {
+    0%, 100% { transform: translateY(0px) scale(1); }
+    50% { transform: translateY(-12.9px) scale(1.03); }
+  }
+  @keyframes spinStar {
+    0% { transform: rotate(0deg) scale(1); }
+    50% { transform: rotate(180deg) scale(1.08); }
+    100% { transform: rotate(360deg) scale(1); }
+  }
+  body.theme-2 {
+    background: linear-gradient(135deg, #e0f2fe 0%, #bae6fd 48%, #7dd3fc 100%);
+    color: #0f172a;
+  }
+  body.theme-2 .bg-watermark {
+    position: fixed; right: 6vw; bottom: -6vh; font-size: 362.9px; font-weight: 800;
+    color: rgba(255, 255, 255, 0.45); line-height: 0.85; pointer-events: none; user-select: none;
+    text-shadow: none; animation: floatSlow 9s ease-in-out infinite;
+  }
+  body.theme-2 .login-card {
+    background: rgba(255, 255, 255, 0.78); backdrop-filter: blur(18.7px);
+    border: 1.5px solid rgba(255, 255, 255, 0.95);
+    box-shadow: 0 20.2px 50.4px rgba(15, 23, 42, 0.12);
+  }
+  body.theme-2 .brand-sub { color: #475569; }
+  body.theme-2 .form-row label { color: #334155; }
+  body.theme-2 .form-input { background: rgba(255, 255, 255, 0.9); border: 1.5px solid #cbd5e1; color: #0f172a; }
+  body.theme-2 .login-btn { background: linear-gradient(135deg, #2563eb 0%, #1D4ED8 100%); }
+  body.theme-2 .top-controls { background: rgba(255, 255, 255, 0.75); border: 1px solid rgba(255, 255, 255, 0.95); }
+  body.theme-2 .ctrl-pill { color: #1e293b; }
+
+  body.theme-4 {
+    background: radial-gradient(circle at 80% 18%, #312e81 0%, #0f172a 48%, #050811 100%);
+    color: #f8fafc;
+  }
+  body.theme-4 .bg-watermark {
+    position: fixed; right: 6vw; bottom: -6vh; font-size: 362.9px; font-weight: 800;
+    color: rgba(99, 102, 241, 0.08); line-height: 0.85; pointer-events: none; user-select: none;
+    animation: floatSlow 9s ease-in-out infinite;
+  }
+  body.theme-4 .login-card {
+    background: rgba(15, 23, 42, 0.78); backdrop-filter: blur(18.7px);
+    border: 1.5px solid rgba(99, 102, 241, 0.38);
+    box-shadow: 0 21.6px 57.6px rgba(0, 0, 0, 0.65);
+  }
+  body.theme-4 .brand-title { color: #ffffff; }
+  body.theme-4 .brand-sub { color: #94a3b8; }
+  body.theme-4 .form-row label { color: #cbd5e1; }
+  body.theme-4 .form-input { background: rgba(9, 13, 24, 0.85); border: 1.5px solid rgba(99, 102, 241, 0.35); color: #ffffff; }
+  body.theme-4 .login-btn { background: linear-gradient(90deg, #3b82f6 0%, #6366f1 50%, #8b5cf6 100%); }
+  body.theme-4 .top-controls { background: rgba(15, 23, 42, 0.82); border: 1px solid rgba(99, 102, 241, 0.35); }
+  body.theme-4 .ctrl-pill { color: #e2e8f0; }
+
+  .top-controls {
+    position: fixed; top: 17.3px; right: 20.2px; z-index: 20;
+    display: flex; align-items: center; gap: 5.8px; padding: 5px 8.6px; border-radius: 999px;
+  }
+  .ctrl-pill {
+    border: none; background: transparent; padding: 5px 10.1px; border-radius: 999px;
+    font-size: 11.7px; font-weight: 700; cursor: pointer;
+  }
+  .ctrl-pill.active { background: linear-gradient(90deg, #3b82f6, #6366f1, #8b5cf6); color: #fff !important; }
+  .login-card { width: 489.6px; max-width: 95vw; border-radius: 23px; padding: 43.2px 40.3px; position: relative; z-index: 10; }
+  .brand-header { display: flex; flex-direction: column; align-items: center; justify-content: center; text-align: center; gap: 13px; margin-bottom: 25.9px; width: 100%; }
+  .gemini-star { width: 90px; height: 90px; flex-shrink: 0; display: block; margin: 0 auto; }
+  .brand-title { font-size: 32.8px; font-weight: 800; letter-spacing: -0.03em; text-align: center; width: 100%; }
+  .brand-title span {
+    background: linear-gradient(90deg, #3b82f6 0%, #6366f1 50%, #8b5cf6 100%);
+    -webkit-background-clip: text; -webkit-text-fill-color: transparent;
+  }
+  .brand-sub { font-size: 12.5px; font-weight: 500; margin-top: 2.9px; }
+  .form-row { margin-bottom: 15.8px; }
+  .form-row label { display: block; font-size: 12.1px; font-weight: 700; margin-bottom: 5.8px; }
+  .form-input { width: 100%; height: 44.6px; padding: 0 14.4px; border-radius: 11.5px; font-size: 15.6px; outline: none; }
+  .login-btn { width: 100%; height: 46.1px; border: none; border-radius: 11.5px; color: #fff; font-size: 16.4px; font-weight: 700; cursor: pointer; margin-top: 8.6px; }
+  .err {
+    background: rgba(239, 68, 68, 0.14); border: 1px solid rgba(239, 68, 68, 0.4);
+    color: #ef4444; padding: 8.6px 11.5px; border-radius: 8.6px; font-size: 12.5px; font-weight: 600; margin-bottom: 14.4px; display: none;
+  }
+
+  * { text-shadow: none !important; }
+  .copy-ico-btn {
+    background: linear-gradient(135deg, #2563eb, #4f46e5) !important;
+    color: #ffffff !important; opacity: 1 !important;
+    height: 25.9px !important; padding: 0 11.5px !important;
+    border-radius: 5.8px !important; font-size: 12.1px !important;
+    font-weight: 700 !important; display: inline-flex !important;
+    align-items: center !important; justify-content: center !important;
+    gap: 4.3px !important; width: auto !important;
+  }
+  .out-proto-box {
+    grid-template-columns: 77.8px 1fr auto !important;
+  }
+
+
+  /* === AQUA REDESIGN OVERRIDES (THEME 2) === */
+  body.theme-2 { background: linear-gradient(135deg, #d6ebfe 0%, #b4dcfc 100%); color: #0f172a; }
+  body.theme-2 .flu-sidebar { background: #133c7a; border-right: none; box-shadow: 2.9px 0 17.3px rgba(0,0,0,0.15); }
+  body.theme-2 .flu-sidebar .sb-logo-title, body.theme-2 .flu-sidebar .sb-chev { color: #ffffff !important; }
+  body.theme-2 .flu-sidebar .sb-item { color: #93c5fd; }
+  body.theme-2 .flu-sidebar .sb-item:hover { background: rgba(255, 255, 255, 0.1); color: #ffffff; }
+  body.theme-2 .flu-sidebar .sb-item.active { background: #2563eb; color: #ffffff; box-shadow: 0 2.9px 10.1px rgba(0,0,0,0.25); }
+  body.theme-2 .flu-sidebar .sb-seg { background: rgba(0,0,0,0.25); border: none; }
+  body.theme-2 .flu-sidebar .sb-seg-btn { color: #93c5fd; }
+  body.theme-2 .flu-sidebar .sb-seg-btn.active { background: #3b82f6; color: #ffffff; box-shadow: none; }
+  body.theme-2 .sb-divider { border-top: 1px solid rgba(255,255,255,0.1); }
+  
+  body.theme-2 .filter-bar { background: rgba(255, 255, 255, 0.35); border: 1px solid rgba(255, 255, 255, 0.6); box-shadow: 0 2.9px 11.5px rgba(0,0,0,0.02); }
+  body.theme-2 .add-plus-btn { background: #133c7a; box-shadow: 0 2.9px 8.6px rgba(19,60,122,0.3); border-radius: 5.8px; }
+  body.theme-2 .status-filter-pill { background: #ffffff; border-radius: 5.8px; border: 1px solid #bae6fd; font-size: 10.1px; }
+  body.theme-2 .status-filter-pill.active { background: #133c7a; color: #ffffff; border-color: #133c7a; }
+  body.theme-2 .status-filter-pill.active b { color: #ffffff !important; }
+  
+  body.theme-2 .table-glass-wrap { background: transparent; border: none; box-shadow: none; }
+  body.theme-2 .streams-table { border-collapse: separate; border-spacing: 0 7.2px; }
+  body.theme-2 .streams-table thead th { background: transparent; border: none; color: #1e3a8a; font-weight: 800; padding-bottom: 2.9px; }
+  body.theme-2 .streams-table tbody tr { background: #ffffff; box-shadow: 0 2.9px 8.6px rgba(0,0,0,0.03); transition: transform 0.1s ease; }
+  body.theme-2 .streams-table tbody tr:hover { transform: translateY(-2px); box-shadow: 0 4.3px 11.5px rgba(0,0,0,0.08); }
+  body.theme-2 .streams-table tbody td { border: none; padding: 13px 11.5px; }
+  body.theme-2 .streams-table tbody td:first-child { border-radius: 8.6px 0 0 8.6px; }
+  body.theme-2 .streams-table tbody td:last-child { border-radius: 0 8.6px 8.6px 0; }
+  
+  body.theme-2 .st-status-Online { background: #d1fae5; color: #065f46; display: inline-block; padding: 2.2px 8.6px; border-radius: 999px; border: 1px solid #a7f3d0; font-size: 9.7px; margin-top: 5.8px; }
+  body.theme-2 .st-status-Waiting { background: #fef3c7; color: #92400e; display: inline-block; padding: 2.2px 8.6px; border-radius: 999px; border: 1px solid #fde68a; font-size: 9.7px; margin-top: 5.8px; }
+  body.theme-2 .st-status-Disabled { background: #f1f5f9; color: #475569; display: inline-block; padding: 2.2px 8.6px; border-radius: 999px; border: 1px solid #e2e8f0; font-size: 9.7px; margin-top: 5.8px; }
+  body.theme-2 .st-status-Error { background: #fee2e2; color: #b91c1c; display: inline-block; padding: 2.2px 8.6px; border-radius: 999px; border: 1px solid #fecaca; font-size: 9.7px; margin-top: 5.8px; }
+  
+  body.theme-2 .sq-btn { border-radius: 50%; background: #e0f2fe; color: #0284c7; border: 1px solid #bae6fd; width: 27.4px; height: 27.4px; }
+  body.theme-2 .sq-btn:hover { background: #bae6fd; }
+  body.theme-2 .buf-toggle-group { background: #e0f2fe; border: 1px solid #bae6fd; border-radius: 5.8px; }
+  body.theme-2 .buf-mode-btn.active { background: #133c7a; color: #ffffff !important; box-shadow: none; }
+  
+  body.theme-2 .top-header .status-capsule { background: transparent; border: none; box-shadow: none; font-size: 10.1px; color: #1e3a8a; }
+  body.theme-2 .top-header .status-capsule b { color: #2563eb; }
+  body.theme-2 .search-wrap input { background: #ffffff; border: 1px solid #bae6fd; }
+</style>
+
+</head>
+<body class="theme-__DEFAULT_THEME__">
+<div class="bg-watermark">Aria</div>
+<div class="top-controls">
+  <button class="ctrl-pill" id="l_theme_2" onclick="setLoginTheme('2')">❄️ Frosted Glass</button>
+  <button class="ctrl-pill" id="l_theme_4" onclick="setLoginTheme('4')">🌌 Deep Space</button>
+  <span style="opacity:0.3;">|</span>
+  <button class="ctrl-pill" id="l_lang_ru" onclick="setLoginLang('ru')">RU</button>
+  <button class="ctrl-pill" id="l_lang_en" onclick="setLoginLang('en')">EN</button>
+</div>
+<div class="login-card">
+  <div class="brand-header">
+    <svg class="gemini-star" viewBox="0 0 100 100" fill="none" xmlns="http://www.w3.org/2000/svg">
+  <defs>
+    <linearGradient id="og_gemini-star" x1="15%" y1="10%" x2="85%" y2="45%">
+      <stop offset="0%" stop-color="#00F0FF"/>
+      <stop offset="100%" stop-color="#0284C7"/>
+    </linearGradient>
+    <linearGradient id="bg_gemini-star" x1="85%" y1="35%" x2="30%" y2="95%">
+      <stop offset="0%" stop-color="#4285F4"/>
+      <stop offset="100%" stop-color="#1D4ED8"/>
+    </linearGradient>
+    <linearGradient id="pg_gemini-star" x1="30%" y1="95%" x2="25%" y2="15%">
+      <stop offset="0%" stop-color="#8B5CF6"/>
+      <stop offset="100%" stop-color="#4F46E5"/>
+    </linearGradient>
+  </defs>
+  <g style="transform-origin: 50px 50px; animation: spinStar 14s linear infinite;">
+    <path d="M 16,22 A 44,44 0 0,1 91,34 C 88,44 79,50 70,50 L 36,29 C 28,24 21,21 16,22 Z" fill="url(#og_gemini-star)"/>
+    <path d="M 91,34 A 44,44 0 0,1 27,88 C 29,78 32,71 36,71 L 70,50 C 79,45 88,41 91,34 Z" fill="url(#bg_gemini-star)"/>
+    <path d="M 27,88 A 44,44 0 0,1 16,22 C 25,21 36,25 36,29 L 36,71 C 36,79 31,85 27,88 Z" fill="url(#pg_gemini-star)"/>
+  </g>
+  <polygon points="37,29 37,71 71,50" fill="#ffffff"/>
+</svg>
+    <div>
+      <div class="brand-title">StreamFlow <span>Aria</span></div>
+      
+    </div>
+  </div>
+  <form onsubmit="doLogin(event)">
+    <div class="err" id="err_box">Неверный логин или пароль</div>
+    <div class="form-row">
+      <label id="t_user_lbl">Логин администратора</label>
+      <input type="text" id="l_user" class="form-input" required autofocus>
+    </div>
+    <div class="form-row">
+      <label id="t_pass_lbl">Пароль</label>
+      <input type="password" id="l_pass" class="form-input" required>
+    </div>
+    <button type="submit" class="login-btn" id="t_btn">Войти в StreamFlow Aria</button>
+  </form>
+</div>
+<script>
+const LOGIN_I18N = {
+  ru: { sub: "", user: "Логин администратора", pass: "Пароль", btn: "Войти в StreamFlow Aria", err: "Неверный логин или пароль" },
+  en: { sub: "", user: "Administrator Login", pass: "Password", btn: "Sign In to StreamFlow Aria", err: "Invalid username or password" }
+};
+let curTheme = localStorage.getItem('flustream_theme_id') || '__DEFAULT_THEME__';
+if (curTheme !== '2' && curTheme !== '4') curTheme = '2';
+let curLang = localStorage.getItem('flustream_lang') || '__DEFAULT_LANG__';
+
+function setLoginTheme(t) {
+  curTheme = (t === '4') ? '4' : '2';
+  document.body.className = 'theme-' + curTheme;
+  document.getElementById('l_theme_2').classList.toggle('active', curTheme === '2');
+  document.getElementById('l_theme_4').classList.toggle('active', curTheme === '4');
+  localStorage.setItem('flustream_theme_id', curTheme);
+  fetch('/api/v3/ui_prefs', {method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({theme:curTheme, lang:curLang})}).catch(()=>{});
+}
+
+function setLoginLang(l) {
+  curLang = (l === 'en') ? 'en' : 'ru';
+  const d = LOGIN_I18N[curLang];
+  const subEl = document.getElementById('t_sub'); if (subEl) subEl.textContent = d.sub;
+  document.getElementById('t_user_lbl').textContent = d.user;
+  document.getElementById('t_pass_lbl').textContent = d.pass;
+  document.getElementById('t_btn').textContent = d.btn;
+  document.getElementById('err_box').textContent = d.err;
+  document.getElementById('l_lang_ru').classList.toggle('active', curLang === 'ru');
+  document.getElementById('l_lang_en').classList.toggle('active', curLang === 'en');
+  localStorage.setItem('flustream_lang', curLang);
+  fetch('/api/v3/ui_prefs', {method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({theme:curTheme, lang:curLang})}).catch(()=>{});
+}
+
+async function doLogin(e) {
+  e.preventDefault();
+  const username = document.getElementById('l_user').value;
+  const password = document.getElementById('l_pass').value;
+  const r = await fetch('/api/v3/login', {
+    method: 'POST', headers: {'Content-Type': 'application/json'},
+    body: JSON.stringify({username, password})
+  });
+  if (r.ok) window.location.href = '/';
+  else document.getElementById('err_box').style.display = 'block';
+}
+setLoginTheme(curTheme);
+setLoginLang(curLang);
+</script>
+</body>
+</html>
