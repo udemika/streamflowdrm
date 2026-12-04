@@ -889,7 +889,8 @@ mod tests {
             s.drm_type = scheme.to_string();
             s.drm_keys = "0123456789abcdef0123456789abcdef:fedcba9876543210fedcba9876543210".to_string();
             assert!(s.has_incoming_drm(), "scheme {}", scheme);
-            assert!(s.uses_ffmpeg(), "scheme {}", scheme);
+            assert!(s.requires_ffmpeg_drm(), "scheme {}", scheme);
+            assert!(!s.uses_ffmpeg(), "AstraG must handle DRM natively for scheme {}", scheme);
         }
 
         let mut none_drm = StreamConfig::default();

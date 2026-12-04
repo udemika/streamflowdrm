@@ -823,12 +823,8 @@ impl Channel {
             st.bitrate.max(st.ts.pcr_bitrate)
         };
         let bps = eff_br / 8.0;
-        let (secs, max_ring_mb) = if self.seg_keep >= 8 {
-            (30.0, 48.0)
-        } else {
-            ((st.ts.gop.min(6.0) + 5.0).clamp(7.5, 12.0), 28.0)
-        };
-        let want = (bps * secs).clamp(2.0 * 1024.0 * 1024.0, max_ring_mb * 1024.0 * 1024.0) as usize;
+        let secs = (st.ts.gop.min(6.0) + 5.0).clamp(7.5, 12.0);
+        let want = (bps * secs).clamp(2.0 * 1024.0 * 1024.0, 28.0 * 1024.0 * 1024.0) as usize;
         let rcap = st.ts.rcap();
         if rcap > 0 {
             if want as f64 > rcap as f64 * 1.25 {
@@ -959,26 +955,14 @@ fn seg_finish(st: &mut ChannelInner, seg_target: f64, seg_keep: usize, now_s: f6
         disc: st.cur_disc,
         data: Arc::new(Bytes::from(buf)),
     };
-    // Duration-aware RFC 8216 live window with dual-buffer modes (Normal 10-12s vs Anti-Freeze 30s):
-    // - Always keep >= 3 segments (RFC 8216 live minimum).
-    // - When seg_keep >= 10 (30s Anti-Freeze mode), keep up to 15 segments / 32s live window.
-    // - Long-GOP 10s 4K segments (~16 MB each) cap at 3-4 segments (30s).
+    // Compact Direct RAM live HLS window (5a9989f AstraG behavior: no 30s buffer bloat)
     let active_hls = now_s - st.hls_last_req <= 60.0;
-    let is_30s_mode = seg_keep >= 8;
-    let max_segs = if is_30s_mode {
-        if active_hls { 15 } else { 10 }
-    } else if active_hls {
+    let max_segs = if active_hls {
         seg_keep.max(6)
     } else {
         seg_keep.clamp(3, 4)
     };
-    let max_win_s = if is_30s_mode {
-        32.0
-    } else if active_hls {
-        18.0
-    } else {
-        12.0
-    };
+    let max_win_s = if active_hls { 18.0 } else { 12.0 };
     st.segs.push_back(seg);
     let mut total_dur: f64 = st.segs.iter().map(|s| s.dur).sum();
     while st.segs.len() > 3
@@ -1405,7 +1389,12 @@ async fn run_astrag_drm_pipe(
     let is_mpd = crate::strivex::is_dash_mpd_url(&resolved_input);
     let is_hls = crate::ffmpeg::is_hls_url(&resolved_input);
 
-    let ff_bin = if spec.stream_cfg.has_incoming_drm() || is_mpd {
+    // Use native Strivex-grade live DASH puller for all .mpd sources (eliminates HTTP 412 / 1-segment EOF freeze)
+    if is_mpd {
+        return crate::dash_pull::run_dash_pull_into_channel(ch, &resolved_input, ua, spec).await;
+    }
+
+    let ff_bin = if spec.stream_cfg.has_incoming_drm() {
         crate::strivex::resolve_drm_ffmpeg_bin(&spec.drm_mgr.drm_dir)
     } else {
         "ffmpeg".to_string()
@@ -1515,7 +1504,7 @@ async fn run_astrag_drm_pipe(
         return "AstraG DRM pipe stdout missing".to_string();
     };
 
-    ch.inner.lock().mode = InputMode::HttpTs;
+    ch.inner.lock().mode = InputMode::Ts;
     let mut buf = vec![0u8; TS * 348];
     let data_started = Instant::now();
 

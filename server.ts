@@ -440,14 +440,14 @@ async function startServer() {
     const origin = `${req.protocol}://${req.get('host')}`;
     const script = `#!/usr/bin/env bash
 set -euo pipefail
-# Автоматическая отправка обновленного StreamFlowAria (AstraG 2x RAM + Multi-DRM + Anti-Stall FFmpeg) в ваш GitHub:
-# https://github.com/udemika/StreamFlowAria
+# Автоматическая отправка обновленного StreamFlowAria (Live DASH Puller + AstraG Direct RAM + Strivex FFmpeg + 5a9989f UI) в ваш GitHub:
+# https://github.com/udemika/streamflowdrm/tree/main/release/StreamFlowAria
 
-WORK_DIR="\${1:-./StreamFlowAria-push}"
-echo "[1/4] Клонирование https://github.com/udemika/StreamFlowAria.git в \$WORK_DIR ..."
+WORK_DIR="\${1:-./streamflowdrm-push}"
+echo "[1/4] Клонирование https://github.com/udemika/streamflowdrm.git в \$WORK_DIR ..."
 rm -rf "\$WORK_DIR"
-git clone https://github.com/udemika/StreamFlowAria.git "\$WORK_DIR"
-cd "\$WORK_DIR"
+git clone https://github.com/udemika/streamflowdrm.git "\$WORK_DIR"
+cd "\$WORK_DIR/release/StreamFlowAria"
 
 echo "[2/4] Загрузка обновленных install.sh и README.md ..."
 curl -fsSL "${origin}/download/install.sh" -o install.sh
@@ -461,9 +461,9 @@ echo "Архив Rust внутри install.sh проверен успешно!"
 
 echo "[4/4] Коммит и отправка (git push) в main ..."
 git add install.sh README.md
-git commit -m "Integrate AstraG 2x RAM buffer with Multi-DRM, restore buffer UI controls, fix FFmpeg DRM anti-stall/anti-loop"
+git commit -m "Fix DRM 1-segment VLC freeze via Rust Live DASH Puller (Strivex algorithm), restore 5a9989f AstraG Direct RAM & UI spacing"
 git push origin main
-echo "Готово! Изменения отправлены в https://github.com/udemika/StreamFlowAria"
+echo "Готово! Изменения отправлены в https://github.com/udemika/streamflowdrm/tree/main/release/StreamFlowAria"
 `;
     res.setHeader('Content-Type', 'application/x-sh; charset=utf-8');
     res.setHeader('Content-Disposition', 'attachment; filename="push-to-github.sh"');
@@ -480,9 +480,9 @@ echo "Готово! Изменения отправлены в https://github.co
       : '';
 
     res.json({
-      repo_url: 'https://github.com/udemika/StreamFlowAria',
+      repo_url: 'https://github.com/udemika/streamflowdrm/tree/main/release/StreamFlowAria',
       source_engine_repo: 'https://github.com/udemika/astrika/tree/main/astrika',
-      version: '5.0.0-rust-astrag-2x-drm',
+      version: '5.0.0-rust-dashpull-drm',
       files: {
         install_sh: {
           size_bytes: installStat?.size || 0,

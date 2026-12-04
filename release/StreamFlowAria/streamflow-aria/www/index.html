@@ -202,10 +202,10 @@
   }
   .sb-chev { font-size: 19px; opacity: 0; transition: opacity 0.1s ease; }
   .flu-sidebar:hover .sb-logo-title, .flu-sidebar:hover .sb-chev { opacity: 1; }
-  .sb-nav { display: flex; flex-direction: column; gap: 5.8px; padding: 0 7.9px; flex: 1; min-height: 0; overflow-y: auto; overflow-x: hidden; scrollbar-width: none; }
+  .sb-nav { display: flex; flex-direction: column; gap: 10.1px; padding: 0 7.9px; flex: 1; min-height: 0; overflow-y: auto; overflow-x: hidden; scrollbar-width: none; }
   .sb-nav::-webkit-scrollbar { display: none; }
   .sb-item {
-    height: 36px; border-radius: 10.1px; display: flex; align-items: center; gap: 11.5px;
+    height: 41.8px; border-radius: 10.1px; display: flex; align-items: center; gap: 11.5px;
     padding: 0 10.1px; cursor: pointer; white-space: nowrap; flex-shrink: 0; transition: background 0.12s ease, color 0.12s ease;
   }
   .sb-ico { width: 17.3px; height: 17.3px; display: inline-flex; align-items: center; justify-content: center; flex-shrink: 0; }
@@ -422,14 +422,14 @@
   /* ==================== ТАБЛИЦА СПИСКА ПОТОКОВ ==================== */
   .filter-bar {
     flex-shrink: 0; display: flex; align-items: center; justify-content: space-between;
-    gap: 8px; flex-wrap: wrap; margin-bottom: 7.2px; padding: 10px 14px; border-radius: 13px;
+    gap: 10px; flex-wrap: nowrap; margin-bottom: 7.2px; padding: 11.5px 15.8px; border-radius: 13px;
   }
-  .search-wrap { position: relative; flex: 1 1 180px; min-width: 160px; max-width: 260px; }
+  .search-wrap { position: relative; flex: 1 1 140px; min-width: 140px; max-width: 268px; }
   .search-wrap input {
     width: 100%; height: 33.1px; padding: 0 11.5px 0 30.2px; border-radius: 8.6px; font-size: 13.8px; font-weight: 500; outline: none;
   }
   .search-wrap .s-ico { position: absolute; left: 10.1px; top: 9.4px; font-size: 13.8px; opacity: 0.6; }
-  .filter-controls { display: flex; align-items: center; gap: 6.5px; flex-wrap: wrap; flex: 1 1 auto; justify-content: flex-end; }
+  .filter-controls { display: flex; align-items: center; gap: 7.2px; flex-wrap: nowrap; flex-shrink: 0; }
     .add-plus-btn, .icon-btn, .status-filter-pill, .buf-mode-btn { white-space: nowrap; flex-shrink: 0; }
 
   .icon-btn {
@@ -571,11 +571,11 @@
 
   /* === FORCE ALIGNMENT CSS === */
   .flu-sidebar { padding-top: 8.6px !important; }
-  .sb-brand { height: 34px !important; margin-bottom: 10px !important; flex-shrink: 0; }
+  .sb-brand { height: 36px !important; margin-bottom: 15.8px !important; flex-shrink: 0; }
   .top-header { height: 51.8px !important; min-height: 51.8px !important; padding: 0 20.2px !important; margin: 0 !important; }
   .work-body { padding: 0 20.2px 11.5px 20.2px !important; }
   .filter-bar { padding: 8.6px 13px !important; margin-top: 0 !important; }
-  #nav_ico_streams { height: 36px !important; margin-top: 0 !important; }
+  #nav_ico_streams { height: 33.1px !important; margin-top: 0 !important; }
   .add-plus-btn { height: 33.1px !important; }
   .batch-bar {
     display: none; align-items: center; gap: 7.2px; padding: 4.3px 10.1px;
@@ -2500,12 +2500,12 @@ function renderStreamsTable(fromPoll = false) {
         <div class="inp-meta">${t('tbl_br')}: <b>${brStr}</b></div>
       </td>
       <td class="muted-cell">
-        <div class="buf-toggle-group">
+        ${engName === 'astrag' ? `<div style="margin-bottom:4px;"><span style="display:inline-flex;align-items:center;gap:4px;padding:2px 7px;border-radius:4px;font-size:10px;font-weight:700;background:rgba(16,185,129,0.12);color:#059669;border:1px solid rgba(16,185,129,0.28);">&#9889; Direct RAM (AstraG)</span></div>` : `<div class="buf-toggle-group">
           <button class="buf-mode-btn ${bMode !== 'normal' ? 'active' : ''}" onclick="setStreamBufferMode('${s.name}', '30s')">${t('buf_30')}</button>
           <button class="buf-mode-btn ${bMode === 'normal' ? 'active' : ''}" onclick="setStreamBufferMode('${s.name}', 'normal')">${t('buf_norm')}</button>
-        </div>
+        </div>`}
         ${st === 'Online' ? `<div style="font-size: 11.2px;margin-top:2px;opacity:0.9;">${s.runtime.codecs}</div>` : (s._cluster_host && st === 'Waiting' ? `<div style="font-size:10.5px;color:#0891b2;font-weight:700;">💤 On-Demand Relay (0% CPU)</div>` : '')}
-        ${st === 'Online' ? `<div><span class="buf-pill">${t('buf_label')} ${bufSec}s / ${targetBuf}s</span></div>` : ''}
+        ${st === 'Online' && engName !== 'astrag' ? `<div><span class="buf-pill">${t('buf_label')} ${bufSec}s / ${targetBuf}s</span></div>` : ''}
       </td>
       <td class="muted-cell">${dvrStr}</td>
       <td>

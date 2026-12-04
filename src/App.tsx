@@ -77,7 +77,7 @@ export default function App() {
   );
 
   const origin = typeof window !== 'undefined' ? window.location.origin : '';
-  const gitPushCmd = `git clone https://github.com/udemika/StreamFlowAria.git && cd StreamFlowAria && curl -fsSL "${origin}/download/install.sh" -o install.sh && curl -fsSL "${origin}/download/README.md" -o README.md && chmod +x install.sh && git add install.sh README.md && git commit -m "AstraG 2x RAM buffer + Multi-DRM support + UI buffer controls + FFmpeg DRM anti-stall fix" && git push origin main`;
+  const gitPushCmd = `git clone https://github.com/udemika/streamflowdrm.git && cd streamflowdrm/release/StreamFlowAria && curl -fsSL "${origin}/download/install.sh" -o install.sh && curl -fsSL "${origin}/download/README.md" -o README.md && chmod +x install.sh && git add install.sh README.md && git commit -m "Fix DRM 1-segment VLC freeze via Rust Live DASH Puller, restore 5a9989f AstraG Direct RAM & UI spacing" && git push origin main`;
 
   return (
     <div className="min-h-screen bg-[#0b101d] text-slate-100 flex flex-col font-sans">
@@ -86,17 +86,17 @@ export default function App() {
         <div className="flex items-center gap-3">
           <div className="flex items-center gap-2 bg-sky-500/10 border border-sky-500/30 px-2.5 py-1 rounded text-sky-400 text-xs font-bold tracking-wide">
             <Cpu className="w-3.5 h-3.5" />
-            <span>StreamFlow Aria v5.0 • Rust AstraG 2x RAM + Multi-DRM</span>
+            <span>StreamFlow Aria v5.0 • Rust Live DASH Puller + AstraG Direct RAM</span>
           </div>
           <div className="hidden xl:flex items-center gap-2 text-xs text-slate-400">
             <span>Репозиторий:</span>
             <a
-              href="https://github.com/udemika/StreamFlowAria"
+              href="https://github.com/udemika/streamflowdrm/tree/main/release/StreamFlowAria"
               target="_blank"
               rel="noreferrer"
               className="text-sky-400 hover:underline inline-flex items-center gap-1 font-mono"
             >
-              udemika/StreamFlowAria
+              udemika/streamflowdrm
               <ExternalLink className="w-3 h-3" />
             </a>
           </div>
@@ -178,7 +178,7 @@ export default function App() {
                 <div className="flex items-center gap-2">
                   <GitBranch className="w-5 h-5 text-sky-400" />
                   <h2 className="text-base font-bold text-white">
-                    Отправка в ваш репозиторий github.com/udemika/StreamFlowAria
+                    Отправка в ваш репозиторий github.com/udemika/streamflowdrm (release/StreamFlowAria)
                   </h2>
                 </div>
                 <a

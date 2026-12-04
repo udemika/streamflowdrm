@@ -262,6 +262,8 @@ impl AppState {
                         },
                         Arc::clone(&self.drm),
                         self.http_client.clone(),
+                        http_port,
+                        hex::encode(self.secret_key),
                     );
                     self.ffmpegs.insert(s.name.clone(), runner);
                 }
@@ -270,7 +272,8 @@ impl AppState {
                 let keep_active = s.mode != "ondemand";
                 let idle_delay = (s.clients_timeout.max(10)) as f64;
                 let seg_target = 2.0f64;
-                let seg_keep = if s.buffer_mode == "normal" { 5 } else { 15 };
+                // 5a9989f behavior: AstraG uses Direct RAM ring (5 segments), never 6s/30s FFmpeg buffer toggle
+                let seg_keep = 5usize;
                 let static_aes_key: Option<[u8; 16]> = {
                     let raw_k = if !s.drm_key.trim().is_empty() {
                         s.drm_key.trim()
@@ -1553,6 +1556,53 @@ async fn handle_request(
             StatusCode::OK,
             &json!({"ok": true, "version": VERSION_STR, "engine": "rust-astrika"}),
         ));
+    }
+
+    // Internal loopback-only live DASH puller MPEG-TS bridge for FFmpeg engine
+    if method == Method::GET && path.starts_with("/__dash_pull/") {
+        let expected_secret = hex::encode(state.secret_key);
+        let got_secret = query.get("secret").map(|s| s.as_str()).unwrap_or("");
+        let sec_ok: bool = got_secret.as_bytes().ct_eq(expected_secret.as_bytes()).into();
+        if !peer.ip().is_loopback() || !sec_ok {
+            return Ok(resp_with_status(StatusCode::FORBIDDEN, "text/plain", "Forbidden"));
+        }
+        let sname_raw = path.trim_start_matches("/__dash_pull/");
+        let Some(sname) = state.resolve_stream_name(sname_raw) else {
+            return Ok(resp_with_status(StatusCode::NOT_FOUND, "text/plain", "Stream not found"));
+        };
+        let Some(scfg) = state.get_stream_cfg(&sname) else {
+            return Ok(resp_with_status(StatusCode::NOT_FOUND, "text/plain", "Stream config not found"));
+        };
+        let idx = query
+            .get("idx")
+            .and_then(|v| v.parse::<usize>().ok())
+            .unwrap_or(0);
+        let raw_url = scfg
+            .inputs
+            .get(idx % scfg.inputs.len().max(1))
+            .cloned()
+            .unwrap_or_default();
+        let clean_url = crate::config::normalize_input_url(raw_url.split('#').next().unwrap_or(&raw_url));
+        if clean_url.is_empty() {
+            return Ok(resp_with_status(StatusCode::BAD_REQUEST, "text/plain", "Empty input URL"));
+        }
+        let ua = scfg.user_agent.clone();
+        let (tx, mut rx) = mpsc::channel::<Bytes>(512);
+        let client = state.http_client.clone();
+        let drm = Arc::clone(&state.drm);
+        tokio::spawn(async move {
+            crate::dash_pull::stream_dash_pull_to_tx(client, drm, scfg, clean_url, ua, tx).await;
+        });
+        let stream = futures_util::stream::poll_fn(move |cx| {
+            rx.poll_recv(cx).map(|opt| opt.map(|b| Ok::<Frame<Bytes>, Infallible>(Frame::data(b))))
+        });
+        let body = BodyExt::boxed_unsync(StreamBody::new(stream));
+        return Ok(Response::builder()
+            .status(StatusCode::OK)
+            .header(CONTENT_TYPE, "video/mp2t")
+            .header(CACHE_CONTROL, "no-cache, no-store")
+            .body(body)
+            .unwrap());
     }
 
     // 2. Auth endpoints

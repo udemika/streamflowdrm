@@ -25,19 +25,17 @@
 
 ### 1. Чистый Rust-движок `AstraG` (порт из `udemika/astrika`) и `FFmpeg (built-in)`
 Весь сервер и потоковый движок **StreamFlow Aria** полностью переписаны на **Rust** (Tokio + Hyper 1.x + Reqwest rustls + SIMD `memchr`), не требуют Python и работают как один нативный бинарник `/opt/flustream/streamflow-aria`:
-- **`AstraG` (Rust / Astrika Engine с 2-уровневой буферизацией и Multi-DRM)** — основной движок приема и раздачи `MPEG-TS / HLS / DASH MPD / UDP / RTP`:
-  - **Двойная буферизация в RAM (2x Dual Buffering)**:
-    1. **Буфер №1 — Zero-Copy Ring Buffer (`TsDemux`)**: автоматический рост кольцевого буфера от 4.5 МБ до 28 МБ (режим `Обычный` 10–12 сек) и до 48 МБ (режим `30 сек` Anti-Freeze) для 4K/UHD потоков, мгновенный старт воспроизведения с ближайшего ключевого кадра (`H.264`, `HEVC`, `MPEG-2`) для `/play/<id>`, `/<id>/mpegts` и `UDP/RTP`.
-    2. **Буфер №2 — Double-Buffered `Arc<Bytes>` HLS Segment Window (`OutSeg`)**: хранение готовых ключевых сегментов HLS в RAM с монотонной нормализацией Continuity Counters (`PAT/PMT/PES`) и переключением `30 сек` (до 15 сегментов / 32 сек) и `Обычный` (5–6 сегментов / 12–18 сек) прямо из таблицы потоков.
-  - **Полная поддержка Multi-DRM в `AstraG` (как в `FFmpeg`)**: нативная Rust-расшифровка `HLS AES-128` в памяти (`#EXT-X-KEY` и статический 128-бит ключ) + встроенный CENC/DASH-декриптор (`Widevine`, `PlayReady`, `FairPlay / CBCS`, `ClearKey`, `.mpd`) с прямой подачей расшифрованного потока в 2x RAM-буфер `AstraG` без временных файлов на диске.
-  - **Параллельный HLS-префетч и точный PCR-пейсинг**: защита от сменных CDN/MD5 токенов, `ETag 304`, кэш DNS (`singleflight + stale-while-revalidate`).
-  - **Выбор одной аудиодорожки с блокировкой остальных**: фильтрация PID и автоматический пересчет таблицы `PMT` с `CRC32` «на лету» без разрыва клиентов (режимы `Track #1`, `Track #2`, ..., `Все дорожки`, `Без звука`).
-  - **Режим сна `Idle` (0% CPU / 0 МБ RAM)**: каналы `On Demand` и кластерные ретрансляции полностью освобождают память и не потребляют трафик при отсутствии зрителей, мгновенно пробуждаясь при подключении клиента.
-- **`FFmpeg (built-in Anti-Stall / Anti-Loop)`** — стабилизированный режим с настройками из проверенной редакции (`-fflags +genpts+discardcorrupt+igndts`, `-rw_timeout 15000000`, `-threads 1 -probesize 5000000 -analyzeduration 5000000`, `-mpegts_flags resend_headers+initial_discontinuity`, `-max_muxing_queue_size 4096`, `-hls_time 4`, `-hls_delete_threshold 4`, `-hls_flags delete_segments+temp_file+independent_segments` без `append_list`) и буферизацией в `/dev/shm/flustream`.
+- **`AstraG` (Rust / Astrika Engine с Direct RAM и нативным Live DASH Puller / Multi-DRM)** — основной движок приема и раздачи `MPEG-TS / HLS / DASH MPD / UDP / RTP`:
+  - **Direct RAM архитектура (как в коммите `5a9989f`)**: компактный Zero-Copy кольцевой буфер `TsDemux` (7.5–12 сек) + готовое окно сегментов `Arc<Bytes>` (`seg_keep = 5`) без лишних переключателей буфера `6s / 30s` (в таблице потоков отображается значок `⚡ Direct RAM (AstraG)`).
+  - **Встроенный Live DASH Puller (`src/dash_pull.rs`, по алгоритму Strivex) + Multi-DRM**: устраняет остановку VLC после 1-го сегмента (`HTTP 412 Precondition Failed` / `EOF` на живых `.mpd` потоках MTS/Kion/Widevine/PlayReady/ClearKey). Puller стартует с безопасным запасом `5` сегментов от live-edge, синхронизирует часы по HTTP `Date`, выравнивает A/V по MP4 `mdhd`/`tfdt` (`-itsoffset`), поддерживает отдельные ключи `default_KID` для видео/аудио и переписывает Continuity Counters MPEG-TS без разрывов.
+  - **Нативная Rust-расшифровка HLS AES-128** в памяти (`#EXT-X-KEY` и статический 128-бит ключ), параллельный HLS-префетч, кэш DNS (`singleflight + stale-while-revalidate`), фильтрация одной аудиодорожки с пересчётом `PMT CRC32`, режим сна `Idle` (0% CPU / 0 МБ RAM).
+- **`FFmpeg (built-in — настройки 5a9989f + Strivex Live DASH Bridge)`**:
+  - Для живых `.mpd` / DRM-потоков `FFmpeg` автоматически принимает непрерывный расшифрованный MPEG-TS через внутренний loopback-мост `/__dash_pull/<stream>` (с флагами Strivex: `-reconnect 1 -reconnect_at_eof 1 -reconnect_streamed 1 -reconnect_on_network_error 1 -reconnect_delay_max 5 -rw_timeout 120000000 -muxdelay 0`), полностью исключая зависание после 1-го сегмента.
+  - Классические параметры `5a9989f` для буферизации в `/dev/shm/flustream`: `-hls_time 4`, `-hls_list_size 6` (`Обычный`) / `10` (`30 сек`), `-hls_delete_threshold 4`, `-hls_flags delete_segments+temp_file+independent_segments`, `-mpegts_flags resend_headers+initial_discontinuity`, `-max_muxing_queue_size 4096`.
 
-### 2. Оперативная 2x буферизация в RAM (`AstraG` 2x RAM + `/dev/shm/flustream`)
-- Все сегменты `HLS` и кольцевой буфер `MPEG-TS` хранятся в оперативной памяти (внутренние `TsDemux Ring + Arc<Bytes>` буферы Rust для `AstraG` и `tmpfs` `/dev/shm/flustream` для `FFmpeg`), что полностью исключает износ SSD/NVMe.
-- Переключение режима буфера (`30 сек` / `Обычный`) как для каждого потока индивидуально (на обоих движках `AstraG` и `FFmpeg`), так и глобально кнопкой `Буфер всех: 30 сек | Обычный`, плюс групповые действия (`Вкл`, `Выкл`, `Рестарт`, `Удалить`).
+### 2. Оперативная буферизация в RAM (`AstraG` Direct RAM + `/dev/shm/flustream` для `FFmpeg`)
+- Все сегменты `HLS` и кольцевой буфер `MPEG-TS` хранятся в оперативной памяти (внутренний Direct RAM в Rust для `AstraG` и `tmpfs` `/dev/shm/flustream` для `FFmpeg`), что полностью исключает износ SSD/NVMe.
+- Для потоков на движке `FFmpeg` доступно переключение режима буфера (`30 сек` / `Обычный`), а для `AstraG` используется прямой Direct RAM-буфер без лишних задержек.
 
 ### 3. Резервирование источников (Multi-Input Failover + авто-возврат)
 - Поддержка протоколов входа: `HTTP / HTTPS (HLS, MPEG-DASH .mpd, MPEG-TS)`, `tshttp://`, `hls://`, `m4f://`, `UDP / RTP (Multicast / Unicast)`.
@@ -98,15 +96,15 @@
 ### Способ 1. Быстрая установка в одну команду (Рекомендуется)
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/udemika/StreamFlowAria/main/install.sh -o /root/install.sh && chmod +x /root/install.sh && sudo bash /root/install.sh
+curl -fsSL https://raw.githubusercontent.com/udemika/streamflowdrm/main/release/StreamFlowAria/install.sh -o /root/install.sh && chmod +x /root/install.sh && sudo bash /root/install.sh
 ```
 
 ### Способ 2. Установка через Git
 
 ```bash
 sudo apt-get update && sudo apt-get install -y git curl
-git clone https://github.com/udemika/StreamFlowAria.git
-cd StreamFlowAria
+git clone https://github.com/udemika/streamflowdrm.git
+cd streamflowdrm/release/StreamFlowAria
 chmod +x install.sh
 sudo ./install.sh
 ```

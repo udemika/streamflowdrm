@@ -1,6 +1,7 @@
 mod channel;
 mod cluster;
 mod config;
+mod dash_pull;
 mod dns;
 mod dvr;
 mod embed;

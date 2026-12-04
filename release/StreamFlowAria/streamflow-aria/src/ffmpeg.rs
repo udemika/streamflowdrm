@@ -259,8 +259,9 @@ pub fn build_ffmpeg_cmd_args(
     ];
 
     let is_http = input_url.starts_with("http://") || input_url.starts_with("https://");
-    let is_mpd = is_dash_mpd_url(input_url);
-    let is_hls = is_hls_url(input_url);
+    let is_dash_bridge = input_url.contains("/__dash_pull/");
+    let is_mpd = !is_dash_bridge && is_dash_mpd_url(input_url);
+    let is_hls = !is_dash_bridge && is_hls_url(input_url);
 
     if let Some(v4l_dev) = input_url.strip_prefix("v4l2://") {
         args.extend(["-f".into(), "v4l2".into(), "-i".into(), v4l_dev.into()]);
@@ -269,7 +270,23 @@ pub fn build_ffmpeg_cmd_args(
     } else if let Some(dvb_dev) = input_url.strip_prefix("dvb://") {
         args.extend(["-f".into(), "mpegts".into(), "-i".into(), dvb_dev.into()]);
     } else {
-        if is_http {
+        if is_dash_bridge {
+            // Strivex-grade loopback MPEG-TS bridge from native live DASH puller
+            args.extend([
+                "-reconnect".into(),
+                "1".into(),
+                "-reconnect_at_eof".into(),
+                "1".into(),
+                "-reconnect_streamed".into(),
+                "1".into(),
+                "-reconnect_on_network_error".into(),
+                "1".into(),
+                "-reconnect_delay_max".into(),
+                "5".into(),
+                "-rw_timeout".into(),
+                "120000000".into(),
+            ]);
+        } else if is_http {
             let ua = if cfg.user_agent.trim().is_empty() {
                 DEFAULT_UA
             } else {
@@ -289,9 +306,11 @@ pub fn build_ffmpeg_cmd_args(
                     "-2".into(),
                 ]);
             } else if !is_mpd {
-                // Continuous single-connection HTTP stream (e.g. raw MPEG-TS)
+                // Continuous single-connection HTTP stream (5a9989f + Strivex reconnect flags)
                 args.extend([
                     "-reconnect".into(),
+                    "1".into(),
+                    "-reconnect_at_eof".into(),
                     "1".into(),
                     "-reconnect_streamed".into(),
                     "1".into(),
@@ -299,6 +318,9 @@ pub fn build_ffmpeg_cmd_args(
                     "5".into(),
                 ]);
             }
+        } else if input_url.starts_with("udp://") {
+            let timeout_us = (cfg.source_timeout.max(10) as u64) * 1_000_000;
+            args.extend(["-timeout".into(), timeout_us.to_string()]);
         }
         if is_mpd || is_hls {
             args.extend([
@@ -350,6 +372,8 @@ pub fn build_ffmpeg_cmd_args(
         "resend_headers+initial_discontinuity".into(),
         "-max_muxing_queue_size".into(),
         "4096".into(),
+        "-muxdelay".into(),
+        "0".into(),
     ]);
 
     let list_size = if cfg.buffer_mode == "normal" {
@@ -399,6 +423,8 @@ pub struct FfmpegRunner {
     pub dvr_root: Option<PathBuf>,
     pub drm: Arc<DrmManager>,
     pub http_client: Client,
+    pub http_port: u16,
+    pub internal_secret: String,
     pub alive: AtomicBool,
     pub started_unix: AtomicI64,
     pub last_client_unix: AtomicI64,
@@ -420,6 +446,8 @@ impl FfmpegRunner {
         dvr_root: Option<PathBuf>,
         drm: Arc<DrmManager>,
         http_client: Client,
+        http_port: u16,
+        internal_secret: String,
     ) -> Arc<Self> {
         let ram_dir = ram_root.join(&cfg.name);
         let _ = fs::create_dir_all(&ram_dir);
@@ -432,6 +460,8 @@ impl FfmpegRunner {
             dvr_root,
             drm,
             http_client,
+            http_port,
+            internal_secret,
             alive: AtomicBool::new(true),
             started_unix: AtomicI64::new(0),
             last_client_unix: AtomicI64::new(now_unix()),
@@ -721,11 +751,48 @@ async fn run_ffmpeg_loop(runner: Arc<FfmpegRunner>) {
             resolve_best_variant_url(&runner.http_client, &clean_url, &cfg.quality, &cfg.user_agent)
                 .await;
 
-        let ff_bin = if cfg.has_incoming_drm() {
-            resolve_drm_ffmpeg_bin(&runner.drm.drm_dir)
+        let is_mpd_input = is_dash_mpd_url(&resolved_input);
+        let effective_input: String;
+        let ff_bin: String;
+        let mut incoming_drm_flags: Vec<String> = Vec::new();
+
+        if is_mpd_input && runner.http_port > 0 {
+            // Route live DASH (.mpd) through our native Strivex-grade loopback puller so FFmpeg
+            // receives continuous decrypted MPEG-TS without HTTP 412 / 1-segment EOF stalls!
+            effective_input = format!(
+                "http://127.0.0.1:{}/__dash_pull/{}?secret={}&idx={}",
+                runner.http_port, cfg.name, runner.internal_secret, idx
+            );
+            ff_bin = "ffmpeg".to_string();
         } else {
-            "ffmpeg".to_string()
-        };
+            effective_input = resolved_input.clone();
+            ff_bin = if cfg.has_incoming_drm() {
+                resolve_drm_ffmpeg_bin(&runner.drm.drm_dir)
+            } else {
+                "ffmpeg".to_string()
+            };
+            if cfg.has_incoming_drm() {
+                match runner
+                    .drm
+                    .resolve_incoming_clearkey(&runner.http_client, &cfg, &resolved_input, &cfg.user_agent)
+                    .await
+                {
+                    Ok(key_hex) => {
+                        if !key_hex.is_empty() {
+                            incoming_drm_flags = drm_args_for_bin(&ff_bin, &resolved_input, &key_hex);
+                        }
+                    }
+                    Err(e) => {
+                        *runner.last_error.lock() = format!("DRM: {}", e);
+                        let next = (idx + 1) % cfg.inputs.len();
+                        runner.active_input_idx.store(next, Ordering::Release);
+                        tokio::time::sleep(Duration::from_secs(3)).await;
+                        continue;
+                    }
+                }
+            }
+        }
+
         let ffprobe_bin = if ff_bin != "ffmpeg" {
             Path::new(&ff_bin)
                 .parent()
@@ -737,29 +804,7 @@ async fn run_ffmpeg_loop(runner: Arc<FfmpegRunner>) {
             "ffprobe".to_string()
         };
 
-        let mut incoming_drm_flags: Vec<String> = Vec::new();
-        if cfg.has_incoming_drm() {
-            match runner
-                .drm
-                .resolve_incoming_clearkey(&runner.http_client, &cfg, &resolved_input, &cfg.user_agent)
-                .await
-            {
-                Ok(key_hex) => {
-                    if !key_hex.is_empty() {
-                        incoming_drm_flags = drm_args_for_bin(&ff_bin, &resolved_input, &key_hex);
-                    }
-                }
-                Err(e) => {
-                    *runner.last_error.lock() = format!("DRM: {}", e);
-                    let next = (idx + 1) % cfg.inputs.len();
-                    runner.active_input_idx.store(next, Ordering::Release);
-                    tokio::time::sleep(Duration::from_secs(3)).await;
-                    continue;
-                }
-            }
-        }
-
-        let cmd_args = build_ffmpeg_cmd_args(&cfg, &resolved_input, &incoming_drm_flags);
+        let cmd_args = build_ffmpeg_cmd_args(&cfg, &effective_input, &incoming_drm_flags);
         let mut cmd = Command::new(&ff_bin);
         cmd.current_dir(&runner.ram_dir)
             .kill_on_drop(true)
