@@ -115,6 +115,7 @@ pub struct ChannelInner {
     pub segs: VecDeque<OutSeg>,
     pub next_seq: i64,
     pub playlist_etag: String,
+    pub hls_target_dur: i64,
     pub hls_psi_cc: [(u16, i8); 9],
 
     // Reusable scratch buffers (zero heap churn per chunk)
@@ -319,6 +320,7 @@ impl Channel {
             segs: VecDeque::with_capacity(8),
             next_seq: 0,
             playlist_etag: String::new(),
+            hls_target_dur: 0,
             hls_psi_cc: [(0xFFFF, -1); 9],
             scratch_pkts: Vec::new(),
             scratch_kfs: Vec::new(),
@@ -542,6 +544,7 @@ impl Channel {
         st.hls_on = true;
         st.cur_started = false;
         st.cseg.clear();
+        st.hls_target_dur = 0;
         st.hls_psi_cc = [(0xFFFF, -1); 9];
         st.fails_row = 0;
         st.cur_url = if self.urls.is_empty() {
@@ -583,6 +586,7 @@ impl Channel {
         st.cur_started = false;
         st.hls_on = false;
         st.playlist_etag.clear();
+        st.hls_target_dur = 0;
         st.ts.release_ring();
         st.ts.reset_psi();
         st.bitrate = 0.0;
@@ -638,7 +642,7 @@ impl Channel {
 
             // Immediate UHD ring growth: prevent initial ring from wrapping on 15-40 Mbps UHD streams
             // or large UHD HLS segments before tick_1s() runs (zero RAM bloat for SD/HD or idle channels).
-            const MAX_RING: usize = 28 * 1024 * 1024;
+            const MAX_RING: usize = 34 * 1024 * 1024;
             let rcap = st.ts.rcap();
             if rcap < MAX_RING {
                 let need_for_chunk = data.len().saturating_mul(3);
@@ -708,19 +712,25 @@ impl Channel {
         }
     }
 
-    /// Render HLS media playlist from cached segments + return its ETag for 304 support.
+    /// Render HLS media playlist from cached segments with RFC 8216 monotonic EXT-X-TARGETDURATION.
     pub fn render_hls_playlist(&self, pre: &str, suf: &str) -> Option<(String, String)> {
-        let st = self.inner.lock();
+        let mut st = self.inner.lock();
         if st.segs.is_empty() {
             return None;
         }
-        // Keep EXT-X-TARGETDURATION stable (>= seg_target, min 2s) so players don't stall when segment durations settle
+        // Keep EXT-X-TARGETDURATION monotonically non-decreasing per wake session so players
+        // (ExoPlayer / TiviMate / VLC) never reload when segment durations fluctuate (e.g. 2 -> 3 -> 2).
         let mut maxd = self.seg_target.max(2.0);
         for s in &st.segs {
             if s.dur > maxd {
                 maxd = s.dur;
             }
         }
+        let cur_td = (maxd.ceil() as i64).max(2);
+        if cur_td > st.hls_target_dur {
+            st.hls_target_dur = cur_td;
+        }
+        let target_dur = st.hls_target_dur;
         let first_play = st.segs.len().saturating_sub(3);
         let mut start_off = 0.0f64;
         for s in st.segs.iter().skip(first_play) {
@@ -730,10 +740,9 @@ impl Channel {
         let mut out = String::with_capacity(128 + st.segs.len() * (pre.len() + suf.len() + 40));
         out.push_str(&format!(
             "#EXTM3U\n#EXT-X-VERSION:3\n#EXT-X-TARGETDURATION:{}\n#EXT-X-MEDIA-SEQUENCE:{}\n",
-            maxd.ceil() as i64,
-            media_seq
+            target_dur, media_seq
         ));
-        if st.segs.len() >= 2 && start_off > 0.5 {
+        if st.segs.len() >= 3 && start_off > 0.5 {
             out.push_str(&format!("#EXT-X-START:TIME-OFFSET=-{:.3}\n", start_off));
         }
         for (i, s) in st.segs.iter().enumerate() {
@@ -756,6 +765,7 @@ impl Channel {
         let now_s = self.now_s();
         let mut st = self.inner.lock();
         st.hls_last_req = now_s;
+        st.last_client_act = now_s;
         st.segs.iter().find(|s| s.seq == seq).map(|s| Arc::clone(&s.data))
     }
 
@@ -847,8 +857,8 @@ impl Channel {
             st.bitrate.max(st.ts.pcr_bitrate)
         };
         let bps = eff_br / 8.0;
-        let secs = (st.ts.gop.min(6.0) + 5.0).clamp(7.5, 12.0);
-        let want = (bps * secs).clamp(2.0 * 1024.0 * 1024.0, 28.0 * 1024.0 * 1024.0) as usize;
+        let secs = (st.ts.gop.min(12.0) + 5.0).clamp(8.0, 17.0);
+        let want = (bps * secs).clamp(2.0 * 1024.0 * 1024.0, 34.0 * 1024.0 * 1024.0) as usize;
         let rcap = st.ts.rcap();
         if rcap > 0 {
             if want as f64 > rcap as f64 * 1.25 {
@@ -979,14 +989,16 @@ fn seg_finish(st: &mut ChannelInner, seg_target: f64, seg_keep: usize, now_s: f6
         disc: st.cur_disc,
         data: Arc::new(Bytes::from(buf)),
     };
-    // Compact Direct RAM live HLS window (5a9989f AstraG behavior: no 30s buffer bloat)
+    // Direct RAM live HLS window (5a9989f-grade stability without /dev/shm):
+    // Keep 8..12 segments (~24-36s) while an HLS client is active so TiviMate/ExoPlayer/VLC
+    // never hit 404 BehindLiveWindow after ~15-20s, and trim to 3 segments when idle (>60s).
     let active_hls = now_s - st.hls_last_req <= 60.0;
     let max_segs = if active_hls {
-        seg_keep.max(6)
+        seg_keep.clamp(8, 12)
     } else {
-        seg_keep.clamp(3, 4)
+        3
     };
-    let max_win_s = if active_hls { 18.0 } else { 12.0 };
+    let max_win_s = if active_hls { 36.0 } else { 15.0 };
     st.segs.push_back(seg);
     let mut total_dur: f64 = st.segs.iter().map(|s| s.dur).sum();
     while st.segs.len() > 3
@@ -1028,9 +1040,9 @@ fn hls_out_feed(
         let d = seg_elapsed(st, hit.pcr, now_s);
         let target = if matches!(st.mode, InputMode::Ts | InputMode::Udp) {
             if st.segs.len() < 2 {
-                1.0
+                1.5
             } else {
-                (seg_target * 0.6).min(1.5)
+                (seg_target * 0.65).min(2.5)
             }
         } else {
             seg_target * 0.72
@@ -1190,7 +1202,7 @@ fn build_udp_outs(specs: &[String]) -> Vec<UdpOut> {
 
 fn parse_input_options(raw_url: &str, default_ua: &str) -> (String, String, bool, bool) {
     let mut ua = if default_ua.trim().is_empty() {
-        "StreamFlowAria/5.0 (Astrika)".to_string()
+        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36".to_string()
     } else {
         default_ua.trim().to_string()
     };
@@ -2373,8 +2385,8 @@ async fn run_hls_input(
                         spawn_refill_inflight(ch, ua, td, refill_cap, &mut queue, &mut inflight);
 
                         // Feed segment: burst immediately in 256 KB chunks (prevents 16 MB scratch_pkts bloat!)
-                        // until 2 output segments exist OR >= 4.5s of media has been bursted (never drain
-                        // the entire live playlist window on long-GOP / 6s UHD segments!).
+                        // Match 5a9989f: fill 3 output segments on normal HLS streams (2 on >=6s long-GOP UHD)
+                        // so players always receive a full multi-segment playlist on cold start without stalling.
                         if !burst_done {
                             const BURST_CHUNK: usize = 1400 * TS;
                             let mut off = 0usize;
@@ -2385,7 +2397,9 @@ async fn run_hls_input(
                             }
                             burst_dur += if seg_dur > 0.2 { seg_dur } else { td.min(6.0) };
                             let nsegs = ch.inner.lock().segs.len();
-                            if nsegs >= 2 || burst_dur >= 4.5 {
+                            let want_burst_segs = if td >= 6.0 { 2 } else { 3 };
+                            let max_burst_dur = if td >= 6.0 { 14.0 } else { 9.0 };
+                            if nsegs >= want_burst_segs || burst_dur >= max_burst_dur {
                                 burst_done = true;
                             }
                         } else {
@@ -2760,8 +2774,8 @@ mod tests {
             "Window Test".into(),
             vec!["http://127.0.0.1:9999/w.ts".into()],
             vec![],
-            2.0,
-            5,
+            3.0,
+            8,
             false,
             20.0,
             false,
@@ -2780,28 +2794,101 @@ mod tests {
         let mut st = ch.inner.lock();
         let dummy = vec![0x47u8; TS * 10];
 
-        // 1. 2-second segments when idle (now_s=200, hls_last_req=0) -> keeps 4
+        // 1. 3-second segments when idle (now_s=200, hls_last_req=0) -> keeps 3 (5a9989f behavior)
         st.hls_last_req = 0.0;
         for _ in 0..8 {
             st.cseg.extend_from_slice(&dummy);
-            assert!(seg_finish(&mut st, 2.0, 5, 200.0, 2.0));
+            assert!(seg_finish(&mut st, 3.0, 8, 200.0, 3.0));
         }
-        assert_eq!(st.segs.len(), 4);
+        assert_eq!(st.segs.len(), 3);
 
-        // 2. 2-second segments when active HLS viewer -> expands to 6 (~12s <= 18s)
+        // 2. 3-second segments when active HLS viewer -> expands to 8 (~24s <= 36s)
         st.hls_last_req = 199.0;
-        for _ in 0..4 {
+        for _ in 0..8 {
             st.cseg.extend_from_slice(&dummy);
-            assert!(seg_finish(&mut st, 2.0, 5, 200.0, 2.0));
+            assert!(seg_finish(&mut st, 3.0, 8, 200.0, 3.0));
         }
-        assert_eq!(st.segs.len(), 6);
+        assert_eq!(st.segs.len(), 8);
 
-        // 3. 10-second 4K segments even with active HLS viewer -> capped at 3 (30s >= 18s)
+        // 3. 10-second 4K segments with active HLS viewer -> keeps 4 (~40s, evicts only beyond 36s)
         st.segs.clear();
         for _ in 0..6 {
             st.cseg.extend_from_slice(&dummy);
-            assert!(seg_finish(&mut st, 2.0, 5, 200.0, 10.0));
+            assert!(seg_finish(&mut st, 3.0, 8, 200.0, 10.0));
         }
-        assert_eq!(st.segs.len(), 3);
+        assert_eq!(st.segs.len(), 4);
+    }
+
+    #[test]
+    fn hls_target_duration_is_monotonic_per_session() {
+        let client = Client::new();
+        let ch = Channel::new(
+            "td1".into(),
+            "TD Test".into(),
+            vec!["http://127.0.0.1:9999/td.ts".into()],
+            vec![],
+            2.0,
+            8,
+            false,
+            20.0,
+            false,
+            String::new(),
+            String::new(),
+            None,
+            "0".into(),
+            String::new(),
+            0,
+            None,
+            None,
+            client,
+            AesKeyCache::new(),
+            Instant::now(),
+        );
+        {
+            let mut st = ch.inner.lock();
+            st.mode = InputMode::Hls;
+            st.segs.push_back(OutSeg {
+                seq: 1,
+                dur: 1.9,
+                disc: false,
+                data: Arc::new(Bytes::from_static(b"a")),
+            });
+            st.segs.push_back(OutSeg {
+                seq: 2,
+                dur: 2.4,
+                disc: false,
+                data: Arc::new(Bytes::from_static(b"b")),
+            });
+        }
+        let (pl1, _) = ch.render_hls_playlist("/td1/", "").unwrap();
+        assert!(pl1.contains("#EXT-X-TARGETDURATION:3\n"), "got:\n{}", pl1);
+
+        // Even after the 2.4s segment slides out, TARGETDURATION must stay 3 (never drop back to 2)
+        {
+            let mut st = ch.inner.lock();
+            st.segs.clear();
+            st.segs.push_back(OutSeg {
+                seq: 3,
+                dur: 1.8,
+                disc: false,
+                data: Arc::new(Bytes::from_static(b"c")),
+            });
+        }
+        let (pl2, _) = ch.render_hls_playlist("/td1/", "").unwrap();
+        assert!(pl2.contains("#EXT-X-TARGETDURATION:3\n"), "got:\n{}", pl2);
+
+        // After sleep(), TARGETDURATION resets for the next wake session
+        ch.sleep();
+        {
+            let mut st = ch.inner.lock();
+            st.segs.push_back(OutSeg {
+                seq: 4,
+                dur: 1.8,
+                disc: false,
+                data: Arc::new(Bytes::from_static(b"d")),
+            });
+        }
+        let (pl3, _) = ch.render_hls_playlist("/td1/", "").unwrap();
+        assert!(pl3.contains("#EXT-X-TARGETDURATION:2\n"), "got:\n{}", pl3);
     }
 }

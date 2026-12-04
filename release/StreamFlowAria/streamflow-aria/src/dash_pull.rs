@@ -16,7 +16,7 @@ use crate::strivex::{drm_key_hex, hex_of, keys_in, ordered_clearkey_key, resolve
 use crate::ts::TS;
 use bytes::Bytes;
 use reqwest::Client;
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::process::Stdio;
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
@@ -594,6 +594,13 @@ pub fn parse_mpd(xml: &str, final_url: &str, now_server_sec: f64) -> Result<Pars
                 continue;
             }
 
+            if as_ctype == "image"
+                || as_ctype == "text"
+                || r_mime.starts_with("image/")
+                || r_mime.starts_with("text/")
+            {
+                continue;
+            }
             let kind = if as_ctype == "video"
                 || r_mime.starts_with("video/")
                 || width > 0
@@ -1000,14 +1007,136 @@ fn rep_media_url(rep: &DashRep, number: i64, time: u64) -> String {
  * 7. Core Live DASH Puller Engine (shared by AstraG & FFmpeg!)
  * ============================================================================ */
 
-#[derive(Clone)]
+#[derive(Clone, Debug)]
 struct SegJob {
     num: i64,
     time: u64,
     wall_s: f64,
+    a_wall_s: f64,
     dur_s: f64,
     v_url: String,
     a_url: Option<String>,
+}
+
+/// Computes Strivex-compatible `-itsoffset` values so output MPEG-TS PTS/DTS always starts near
+/// `10.0s` (eliminating 33-bit PCR wrap corruption on 14M+ second live `tfdt` streams like AIV-CDN)
+/// while preserving exact millisecond A/V alignment.
+pub fn compute_av_itsoffsets(
+    v_dec: Option<f64>,
+    a_dec: Option<f64>,
+    v_wall: f64,
+    a_wall: f64,
+) -> (f64, f64) {
+    match (v_dec, a_dec) {
+        (Some(vd), Some(ad)) if vd.is_finite() && ad.is_finite() => {
+            if (vd - ad).abs() < 30.0 {
+                // Both tracks share the same tfdt epoch: shift BOTH by the exact same base so
+                // relative A/V offset (ad - vd) is preserved 100% and timestamps start near 10.0s.
+                let base = vd.min(ad);
+                let shift = 10.0 - base;
+                (shift, shift)
+            } else {
+                // Separate tfdt epochs: rebase each track to 10.0s aligned via wall clock delta.
+                let wall_delta = (a_wall - v_wall).clamp(-10.0, 10.0);
+                (10.0 - vd, wall_delta + 10.0 - ad)
+            }
+        }
+        (Some(vd), None) if vd.is_finite() => (10.0 - vd, 0.0),
+        _ => (0.0, 0.0),
+    }
+}
+
+fn find_matching_audio_entry<'a>(
+    a_rep: &'a DashRep,
+    v_ent: &TimelineEntry,
+    v_idx: usize,
+    v_wall: f64,
+    ast: f64,
+    pstart: f64,
+) -> Option<&'a TimelineEntry> {
+    let atl = &a_rep.tmpl.timeline;
+    if atl.is_empty() {
+        return None;
+    }
+    // 1. Exact segment number match (rock-solid for $Number$ + SegmentTimeline MPDs like AIV-CDN)
+    if let Some(found) = atl.iter().rev().find(|a| a.num == v_ent.num) {
+        return Some(found);
+    }
+    // 2. Closest wall-clock match (for $Time$ timelines where video & audio cadences differ slightly)
+    let ats = a_rep.tmpl.timescale.max(1) as f64;
+    let apto = a_rep.tmpl.presentation_time_offset;
+    let best = atl.iter().min_by(|a, b| {
+        let wa = ast + pstart + (a.t.saturating_sub(apto) as f64) / ats;
+        let wb = ast + pstart + (b.t.saturating_sub(apto) as f64) / ats;
+        (wa - v_wall)
+            .abs()
+            .partial_cmp(&(wb - v_wall).abs())
+            .unwrap_or(std::cmp::Ordering::Equal)
+    });
+    best.or_else(|| atl.get(v_idx))
+}
+
+/// Appends strictly newer timeline segments past `(last_queued_t, last_queued_num)` into `queue`.
+/// Prevents re-queuing hours of older DVR/timeShiftBufferDepth segments on MPD refresh!
+fn enqueue_new_timeline_entries(
+    v_rep: &DashRep,
+    a_rep: Option<&DashRep>,
+    use_audio: bool,
+    ast: f64,
+    pstart: f64,
+    last_queued_t: &mut u64,
+    last_queued_num: &mut i64,
+    queue: &mut Vec<SegJob>,
+) -> usize {
+    let mut added = 0usize;
+    let vts = v_rep.tmpl.timescale.max(1) as f64;
+    let vpto = v_rep.tmpl.presentation_time_offset;
+    for (idx, ent) in v_rep.tmpl.timeline.iter().enumerate() {
+        let is_newer = if ent.t > 0 && *last_queued_t > 0 {
+            ent.t > *last_queued_t
+        } else {
+            ent.num > *last_queued_num
+        };
+        if !is_newer {
+            continue;
+        }
+        let wall = ast + pstart + (ent.t.saturating_sub(vpto) as f64) / vts;
+        let (a_url, a_wall) = if use_audio {
+            if let Some(ar) = a_rep {
+                if let Some(ae) = find_matching_audio_entry(ar, ent, idx, wall, ast, pstart) {
+                    let aw = ast
+                        + pstart
+                        + (ae.t.saturating_sub(ar.tmpl.presentation_time_offset) as f64)
+                            / (ar.tmpl.timescale.max(1) as f64);
+                    (Some(rep_media_url(ar, ae.num, ae.t)), aw)
+                } else {
+                    (Some(rep_media_url(ar, ent.num, ent.t)), wall)
+                }
+            } else {
+                (None, wall)
+            }
+        } else {
+            (None, wall)
+        };
+        let dur = (ent.d as f64 / vts).clamp(0.5, 30.0);
+        if ent.t > *last_queued_t {
+            *last_queued_t = ent.t;
+        }
+        if ent.num > *last_queued_num {
+            *last_queued_num = ent.num;
+        }
+        queue.push(SegJob {
+            num: ent.num,
+            time: ent.t,
+            wall_s: wall,
+            a_wall_s: a_wall,
+            dur_s: dur,
+            v_url: rep_media_url(v_rep, ent.num, ent.t),
+            a_url,
+        });
+        added += 1;
+    }
+    added
 }
 
 /// Runs a complete live DASH puller session, sending continuous decrypted MPEG-TS chunks
@@ -1151,7 +1280,8 @@ where
         };
 
         let mut timeline_queue: Vec<SegJob> = Vec::new();
-        let mut seen_times: HashSet<u64> = HashSet::new();
+        let mut last_queued_t: u64 = 0;
+        let mut last_queued_num: i64 = i64::MIN;
         if is_timeline {
             let tl = &v_rep.tmpl.timeline;
             let start_idx = if mpd.is_dynamic {
@@ -1159,30 +1289,22 @@ where
             } else {
                 0
             };
-            for (idx, ent) in tl.iter().enumerate().skip(start_idx) {
-                let a_url = if use_audio {
-                    a_rep.as_ref().map(|ar| {
-                        let a_ent = ar.tmpl.timeline.get(idx).unwrap_or(ent);
-                        rep_media_url(ar, a_ent.num, a_ent.t)
-                    })
-                } else {
-                    None
-                };
-                let wall = mpd.availability_start_sec
-                    + mpd.period_start_sec
-                    + (ent.t.saturating_sub(v_rep.tmpl.presentation_time_offset) as f64)
-                        / (v_rep.tmpl.timescale.max(1) as f64);
-                let dur = (ent.d as f64 / v_rep.tmpl.timescale.max(1) as f64).clamp(0.5, 30.0);
-                seen_times.insert(ent.t);
-                timeline_queue.push(SegJob {
-                    num: ent.num,
-                    time: ent.t,
-                    wall_s: wall,
-                    dur_s: dur,
-                    v_url: rep_media_url(&v_rep, ent.num, ent.t),
-                    a_url,
-                });
+            // Initialize monotonic watermark right BEFORE start_idx so older DVR entries are NEVER re-queued!
+            if start_idx > 0 {
+                let prev = &tl[start_idx - 1];
+                last_queued_t = prev.t;
+                last_queued_num = prev.num;
             }
+            enqueue_new_timeline_entries(
+                &v_rep,
+                a_rep.as_ref(),
+                use_audio,
+                mpd.availability_start_sec,
+                mpd.period_start_sec,
+                &mut last_queued_t,
+                &mut last_queued_num,
+                &mut timeline_queue,
+            );
         }
 
         // Helper to build the first segment job to calibrate A/V tfdt offsets
@@ -1200,6 +1322,7 @@ where
                 num: cur_num,
                 time: 0,
                 wall_s: wall,
+                a_wall_s: wall,
                 dur_s: seg_dur_s,
                 v_url: rep_media_url(&v_rep, cur_num, 0),
                 a_url: if use_audio {
@@ -1261,27 +1384,20 @@ where
             }
         };
 
-        // 4. Compute exact A/V sync -itsoffset from MP4 mdhd + tfdt (just like Strivex!)
-        let mut v_off = 0.0f64;
-        let mut a_off = 0.0f64;
-        if let Some(ref ab) = first_a_bytes {
-            let v_ts = parse_mp4_mdhd_timescale(&v_init_bytes)
-                .unwrap_or(v_rep.tmpl.timescale.max(1) as u32) as f64;
+        // 4. Compute Strivex-compatible A/V sync -itsoffset from MP4 mdhd + tfdt
+        // Rebases huge live tfdt (e.g. 14.6M+ seconds on AIV-CDN) cleanly to ~10.0s so MPEG-TS 33-bit PCR never wraps!
+        let v_ts = parse_mp4_mdhd_timescale(&v_init_bytes)
+            .unwrap_or(v_rep.tmpl.timescale.max(1) as u32) as f64;
+        let v_dec = parse_mp4_tfdt(&first_v_bytes).map(|t| t as f64 / v_ts);
+        let a_dec = first_a_bytes.as_ref().and_then(|ab| {
             let a_ts = a_init_bytes
                 .as_deref()
                 .and_then(parse_mp4_mdhd_timescale)
                 .or_else(|| a_rep.as_ref().map(|ar| ar.tmpl.timescale.max(1) as u32))
                 .unwrap_or(48000) as f64;
-            if let (Some(v_tfdt), Some(a_tfdt)) = (parse_mp4_tfdt(&first_v_bytes), parse_mp4_tfdt(ab)) {
-                let vd = v_tfdt as f64 / v_ts;
-                let ad = a_tfdt as f64 / a_ts;
-                if (vd - ad).abs() < 30.0 {
-                    let base = vd.min(ad);
-                    v_off = (vd - base).max(0.0);
-                    a_off = (ad - base).max(0.0);
-                }
-            }
-        }
+            parse_mp4_tfdt(ab).map(|t| t as f64 / a_ts)
+        });
+        let (v_off, a_off) = compute_av_itsoffsets(v_dec, a_dec, first_job.wall_s, first_job.a_wall_s);
 
         let has_audio_stream = use_audio && first_a_bytes.is_some();
 
@@ -1426,6 +1542,7 @@ where
         let feeder_client = client.clone();
         let feeder_ua = ua.clone();
         let feeder_mpd_url = mpd_url.clone();
+        let mut feeder_active_url = final_url.clone();
         let feeder_stop = should_stop.clone();
         let feeder_quality = cfg.quality.clone();
         let feeder_audio = cfg.audio_track.clone();
@@ -1474,17 +1591,30 @@ where
 
                 // Build next SegJob
                 let next_job: SegJob = if is_timeline {
-                    if timeline_queue.is_empty() {
-                        if !mpd.is_dynamic {
-                            break;
-                        }
-                        let wait_left = Duration::from_secs_f64(active_min_upd)
-                            .saturating_sub(last_mpd_refresh.elapsed());
-                        if !wait_left.is_zero() {
-                            tokio::time::sleep(wait_left.min(Duration::from_secs(2))).await;
+                    // Proactively refresh dynamic MPD BEFORE queue empties (or when empty)
+                    let poll_interval = active_min_upd.clamp(1.2, 2.5);
+                    let need_refresh = mpd.is_dynamic
+                        && (timeline_queue.is_empty()
+                            || (timeline_queue.len() <= 2
+                                && last_mpd_refresh.elapsed() >= Duration::from_secs_f64(poll_interval)));
+                    if need_refresh {
+                        if timeline_queue.is_empty() {
+                            let wait_left = Duration::from_secs_f64(poll_interval)
+                                .saturating_sub(last_mpd_refresh.elapsed());
+                            if !wait_left.is_zero() {
+                                tokio::time::sleep(wait_left.min(Duration::from_millis(1200))).await;
+                            }
                         }
                         last_mpd_refresh = Instant::now();
-                        if let Ok((fu, txt, coff)) = fetch_mpd_text(&feeder_client, &feeder_mpd_url, &feeder_ua).await {
+                        let refresh_res = match fetch_mpd_text(&feeder_client, &feeder_active_url, &feeder_ua).await {
+                            Ok(v) => Ok(v),
+                            Err(_) if feeder_active_url != feeder_mpd_url => {
+                                fetch_mpd_text(&feeder_client, &feeder_mpd_url, &feeder_ua).await
+                            }
+                            Err(e) => Err(e),
+                        };
+                        if let Ok((fu, txt, coff)) = refresh_res {
+                            feeder_active_url = fu.clone();
                             cur_clock_off = coff;
                             if let Ok(m2) = parse_mpd(&txt, &fu, now_unix_f64() + cur_clock_off) {
                                 if m2.period_id != period_id_init {
@@ -1496,47 +1626,35 @@ where
                                 active_min_upd = m2.min_update_period_sec;
                                 if let Some(vr2) = select_video_rep(&m2.video_reps, &feeder_quality) {
                                     let ar2 = select_audio_rep(&m2.audio_reps, &feeder_audio);
-                                    for (idx, ent) in vr2.tmpl.timeline.iter().enumerate() {
-                                        if seen_times.insert(ent.t) {
-                                            let a_url = if has_audio_stream {
-                                                ar2.as_ref().map(|ar| {
-                                                    let ae = ar.tmpl.timeline.get(idx).unwrap_or(ent);
-                                                    rep_media_url(ar, ae.num, ae.t)
-                                                })
-                                            } else {
-                                                None
-                                            };
-                                            let wall = active_ast
-                                                + active_pstart
-                                                + (ent.t.saturating_sub(vr2.tmpl.presentation_time_offset) as f64)
-                                                    / (vr2.tmpl.timescale.max(1) as f64);
-                                            let dur = (ent.d as f64 / vr2.tmpl.timescale.max(1) as f64).clamp(0.5, 30.0);
-                                            timeline_queue.push(SegJob {
-                                                num: ent.num,
-                                                time: ent.t,
-                                                wall_s: wall,
-                                                dur_s: dur,
-                                                v_url: rep_media_url(&vr2, ent.num, ent.t),
-                                                a_url,
-                                            });
-                                        }
+                                    let added = enqueue_new_timeline_entries(
+                                        &vr2,
+                                        ar2.as_ref(),
+                                        has_audio_stream,
+                                        active_ast,
+                                        active_pstart,
+                                        &mut last_queued_t,
+                                        &mut last_queued_num,
+                                        &mut timeline_queue,
+                                    );
+                                    if added > 0 {
+                                        not_ready_streak = 0;
                                     }
                                     active_v_rep = vr2;
                                     active_a_rep = ar2;
                                 }
                             }
                         }
-                        if seen_times.len() > 256 {
-                            seen_times.clear();
+                    }
+                    if timeline_queue.is_empty() {
+                        if !mpd.is_dynamic {
+                            break;
                         }
-                        if timeline_queue.is_empty() {
-                            not_ready_streak += 1;
-                            if not_ready_streak > 15 {
-                                break;
-                            }
-                            tokio::time::sleep(Duration::from_millis(800)).await;
-                            continue;
+                        not_ready_streak += 1;
+                        if not_ready_streak > 20 {
+                            break;
                         }
+                        tokio::time::sleep(Duration::from_millis(700)).await;
+                        continue;
                     }
                     timeline_queue.remove(0)
                 } else {
@@ -1544,7 +1662,15 @@ where
                     // Periodically refresh MPD every 45s to catch Period switches or CDN edge token updates
                     if mpd.is_dynamic && last_mpd_refresh.elapsed() >= Duration::from_secs(45) {
                         last_mpd_refresh = Instant::now();
-                        if let Ok((fu, txt, coff)) = fetch_mpd_text(&feeder_client, &feeder_mpd_url, &feeder_ua).await {
+                        let refresh_res = match fetch_mpd_text(&feeder_client, &feeder_active_url, &feeder_ua).await {
+                            Ok(v) => Ok(v),
+                            Err(_) if feeder_active_url != feeder_mpd_url => {
+                                fetch_mpd_text(&feeder_client, &feeder_mpd_url, &feeder_ua).await
+                            }
+                            Err(e) => Err(e),
+                        };
+                        if let Ok((fu, txt, coff)) = refresh_res {
+                            feeder_active_url = fu.clone();
                             cur_clock_off = coff;
                             if let Ok(m2) = parse_mpd(&txt, &fu, now_unix_f64() + cur_clock_off) {
                                 if m2.period_id != period_id_init {
@@ -1584,6 +1710,7 @@ where
                         num: cur_num,
                         time: 0,
                         wall_s: wall,
+                        a_wall_s: wall,
                         dur_s: seg_dur_s,
                         v_url: rep_media_url(&active_v_rep, cur_num, 0),
                         a_url: if has_audio_stream {
@@ -1859,5 +1986,83 @@ mod tests {
         assert_eq!(parse_iso_duration("PT2S"), Some(2.0));
         assert_eq!(parse_iso_duration("PT1M30.5S"), Some(90.5));
         assert!(parse_http_date_unix("Fri, 04 Dec 2026 04:20:00 GMT").is_some());
+    }
+
+    #[test]
+    fn timeline_refresh_never_requeues_old_dvr_segments() {
+        // Mirrors Amazon AIV-CDN live MPD: r="1799" (1800 segments in 1h DVR window)
+        let mpd1 = r#"<?xml version="1.0" encoding="utf-8"?>
+<MPD type="dynamic" availabilityStartTime="2026-06-17T16:33:23+00:00" minimumUpdatePeriod="PT5S">
+  <Period id="0" start="PT2.300S">
+    <AdaptationSet mimeType="video/mp4">
+      <Representation id="6" width="1920" height="1080" bandwidth="8200000" codecs="avc1.640028">
+        <SegmentTemplate timescale="25000" media="cenc_video_6_0_$Number$.mp4" initialization="cenc_video_6_0_init.mp4" startNumber="7338415" presentationTimeOffset="57500">
+          <SegmentTimeline><S t="366920760700" d="50000" r="1799"/></SegmentTimeline>
+        </SegmentTemplate>
+      </Representation>
+    </AdaptationSet>
+  </Period>
+</MPD>"#;
+        let mpd2 = r#"<?xml version="1.0" encoding="utf-8"?>
+<MPD type="dynamic" availabilityStartTime="2026-06-17T16:33:23+00:00" minimumUpdatePeriod="PT5S">
+  <Period id="0" start="PT2.300S">
+    <AdaptationSet mimeType="video/mp4">
+      <Representation id="6" width="1920" height="1080" bandwidth="8200000" codecs="avc1.640028">
+        <SegmentTemplate timescale="25000" media="cenc_video_6_0_$Number$.mp4" initialization="cenc_video_6_0_init.mp4" startNumber="7338417" presentationTimeOffset="57500">
+          <SegmentTimeline><S t="366920860700" d="50000" r="1799"/></SegmentTimeline>
+        </SegmentTemplate>
+      </Representation>
+    </AdaptationSet>
+  </Period>
+</MPD>"#;
+        let p1 = parse_mpd(mpd1, "https://cdn.example/cenc.mpd", 1796394430.0).unwrap();
+        let vr1 = &p1.video_reps[0];
+        assert_eq!(vr1.tmpl.timeline.len(), 1800);
+
+        let start_idx = vr1.tmpl.timeline.len() - START_BEHIND_SEGS as usize;
+        let mut last_t = vr1.tmpl.timeline[start_idx - 1].t;
+        let mut last_num = vr1.tmpl.timeline[start_idx - 1].num;
+        let mut queue = Vec::new();
+        let added1 = enqueue_new_timeline_entries(
+            vr1,
+            None,
+            false,
+            p1.availability_start_sec,
+            p1.period_start_sec,
+            &mut last_t,
+            &mut last_num,
+            &mut queue,
+        );
+        assert_eq!(added1, 5);
+        assert_eq!(queue.first().unwrap().num, 7338415 + 1795);
+        assert_eq!(queue.last().unwrap().num, 7338415 + 1799);
+
+        // Drain queue and refresh with mpd2 (slid forward by 2 segments): MUST ONLY enqueue 2 new segments!
+        queue.clear();
+        let p2 = parse_mpd(mpd2, "https://cdn.example/cenc.mpd", 1796394434.0).unwrap();
+        let vr2 = &p2.video_reps[0];
+        let added2 = enqueue_new_timeline_entries(
+            vr2,
+            None,
+            false,
+            p2.availability_start_sec,
+            p2.period_start_sec,
+            &mut last_t,
+            &mut last_num,
+            &mut queue,
+        );
+        assert_eq!(added2, 2);
+        assert_eq!(queue[0].num, 7338415 + 1800);
+        assert_eq!(queue[1].num, 7338415 + 1801);
+    }
+
+    #[test]
+    fn rebases_large_tfdt_to_10s_preserving_av_sync() {
+        // 14.6M+ second live tfdt (Amazon AIV-CDN) with 14ms audio offset
+        let vd = 366_920_760_700.0 / 25_000.0;
+        let ad = 469_658_574_144.0 / 32_000.0;
+        let (v_off, a_off) = compute_av_itsoffsets(Some(vd), Some(ad), 100.0, 100.014);
+        assert!((vd + v_off - 10.0).abs() < 0.001);
+        assert!(((ad + a_off) - (vd + v_off) - (ad - vd)).abs() < 1e-6);
     }
 }

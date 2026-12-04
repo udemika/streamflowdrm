@@ -30,8 +30,7 @@ use hmac::{Hmac, Mac};
 use http_body_util::{BodyExt, Full, StreamBody};
 use hyper::body::{Frame, Incoming};
 use hyper::header::{
-    AUTHORIZATION, CACHE_CONTROL, CONNECTION, CONTENT_TYPE, COOKIE, ETAG, HOST, IF_NONE_MATCH,
-    SET_COOKIE, USER_AGENT,
+    AUTHORIZATION, CACHE_CONTROL, CONTENT_TYPE, COOKIE, HOST, SET_COOKIE, USER_AGENT,
 };
 use hyper::server::conn::http1;
 use hyper::service::service_fn;
@@ -106,6 +105,7 @@ impl AppState {
             .pool_max_idle_per_host(16)
             .pool_idle_timeout(Duration::from_secs(45))
             .tcp_nodelay(true)
+            .http1_title_case_headers()
             .connect_timeout(Duration::from_secs(6))
             .danger_accept_invalid_certs(true)
             .build()
@@ -271,9 +271,9 @@ impl AppState {
                 want_astrag.insert(s.name.clone());
                 let keep_active = s.mode != "ondemand";
                 let idle_delay = (s.clients_timeout.max(10)) as f64;
-                let seg_target = 2.0f64;
-                // 5a9989f behavior: AstraG uses Direct RAM ring (5 segments), never 6s/30s FFmpeg buffer toggle
-                let seg_keep = 5usize;
+                let seg_target = 3.0f64;
+                // 5a9989f-grade Direct RAM HLS window (8 segments = ~24s in RAM, 0 MB /dev/shm)
+                let seg_keep = 8usize;
                 let static_aes_key: Option<[u8; 16]> = {
                     let raw_k = if !s.drm_key.trim().is_empty() {
                         s.drm_key.trim()
@@ -975,14 +975,37 @@ async fn serve_mpegts(
         .unwrap_or("IPTV Player")
         .to_string();
 
-    // If stream uses FFmpeg engine (or incoming DRM), proxy its RAM HLS segments strictly in monotonic sequence order without looping.
+    // If stream uses FFmpeg engine (or incoming DRM), wait for first segment then smoothly pace
+    // RAM HLS segments in monotonic sequence order (exact 5a9989f server.py pacing, no burst/silence stalls).
     if stream_cfg.uses_ffmpeg() {
         let Some(ff) = state.ffmpegs.get(&stream_cfg.name).map(|e| Arc::clone(e.value())) else {
             return resp_with_status(StatusCode::SERVICE_UNAVAILABLE, "text/plain", "FFmpeg stream not running");
         };
         ff.touch_client();
         let ram_dir = ff.ram_dir.clone();
-        let (tx, rx) = mpsc::channel::<Result<Frame<Bytes>, Infallible>>(16);
+        let m3u8_wait = ram_dir.join("index.m3u8");
+        let ready_deadline = Instant::now() + Duration::from_secs(10);
+        let mut ready = false;
+        loop {
+            ff.touch_client();
+            if let Ok(txt) = tokio::fs::read_to_string(&m3u8_wait).await {
+                if txt.lines().any(|l| {
+                    let t = l.trim();
+                    !t.is_empty() && !t.starts_with('#')
+                }) {
+                    ready = true;
+                    break;
+                }
+            }
+            if Instant::now() >= ready_deadline {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(150)).await;
+        }
+        if !ready {
+            return resp_with_status(StatusCode::SERVICE_UNAVAILABLE, "text/plain", "Stream warming up");
+        }
+        let (tx, rx) = mpsc::channel::<Result<Frame<Bytes>, Infallible>>(32);
         let sid = next_session_id();
         let cancel = Arc::new(tokio::sync::Notify::new());
         let bytes_sent = Arc::new(AtomicU64::new(0));
@@ -1009,33 +1032,51 @@ async fn serve_mpegts(
         let st_clone = Arc::clone(&state);
         tokio::spawn(async move {
             let mut last_sent_seq: Option<u64> = None;
+            let mut first_seg_burst = true;
             loop {
-                tokio::select! {
-                    _ = cancel.notified() => break,
-                    _ = tokio::time::sleep(Duration::from_millis(250)) => {}
-                }
                 ff.touch_client();
                 let m3u8 = ram_dir.join("index.m3u8");
                 let Ok(txt) = tokio::fs::read_to_string(&m3u8).await else {
-                    continue;
+                    tokio::select! {
+                        _ = cancel.notified() => break,
+                        _ = tokio::time::sleep(Duration::from_millis(120)) => continue,
+                    }
                 };
-                let segs: Vec<(Option<u64>, String)> = txt
-                    .lines()
-                    .map(|l| l.trim())
-                    .filter(|l| !l.is_empty() && !l.starts_with('#'))
-                    .map(|l| {
-                        let fname = std::path::Path::new(l)
-                            .file_name()
-                            .and_then(|n| n.to_str())
-                            .unwrap_or(l)
-                            .to_string();
-                        (parse_seg_seq(&fname), fname)
-                    })
-                    .collect();
-                if segs.is_empty() {
-                    continue;
+                let mut cur_dur = 4.0f64;
+                let mut segs: Vec<(Option<u64>, String, f64)> = Vec::new();
+                for raw in txt.lines() {
+                    let l = raw.trim();
+                    if l.is_empty() {
+                        continue;
+                    }
+                    if let Some(rest) = l.strip_prefix("#EXTINF:") {
+                        if let Some(d_str) = rest.split(',').next() {
+                            if let Ok(d) = d_str.trim().parse::<f64>() {
+                                if d > 0.2 {
+                                    cur_dur = d;
+                                }
+                            }
+                        }
+                        continue;
+                    }
+                    if l.starts_with('#') {
+                        continue;
+                    }
+                    let fname = std::path::Path::new(l)
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .unwrap_or(l)
+                        .to_string();
+                    segs.push((parse_seg_seq(&fname), fname, cur_dur));
+                    cur_dur = 4.0;
                 }
-                let max_seq = segs.iter().filter_map(|(sq, _)| *sq).max();
+                if segs.is_empty() {
+                    tokio::select! {
+                        _ = cancel.notified() => break,
+                        _ = tokio::time::sleep(Duration::from_millis(120)) => continue,
+                    }
+                }
+                let max_seq = segs.iter().filter_map(|(sq, _, _)| *sq).max();
                 // Detect clean FFmpeg restart where seg_000000 restarts below last_sent_seq
                 if let (Some(prev), Some(mx)) = (last_sent_seq, max_seq) {
                     if mx.saturating_add(4) < prev {
@@ -1047,25 +1088,78 @@ async fn serve_mpegts(
                 } else {
                     0
                 };
-                for (seq_opt, seg) in segs.into_iter().skip(start_from) {
-                    if let (Some(prev), Some(seq)) = (last_sent_seq, seq_opt) {
-                        if seq <= prev {
+                let pending: Vec<(Option<u64>, String, f64)> = segs
+                    .into_iter()
+                    .skip(start_from)
+                    .filter(|(seq_opt, _, _)| match (last_sent_seq, seq_opt) {
+                        (Some(prev), Some(seq)) => *seq > prev,
+                        _ => true,
+                    })
+                    .collect();
+                let mut sent_any = false;
+                let pending_len = pending.len();
+                for (idx_s, (seq_opt, seg, seg_dur)) in pending.into_iter().enumerate() {
+                    let Ok(data) = tokio::fs::read(ram_dir.join(&seg)).await else {
+                        continue;
+                    };
+                    if data.is_empty() {
+                        continue;
+                    }
+                    if let Some(seq) = seq_opt {
+                        last_sent_seq = Some(seq);
+                    }
+                    let is_latest = idx_s + 1 == pending_len;
+                    let seg_bps = (data.len() as f64) / seg_dur.clamp(0.5, 15.0);
+                    let mut seg_clock = Instant::now();
+                    let mut off = 0usize;
+                    while off < data.len() {
+                        ff.touch_client();
+                        let chunk_sz = if first_seg_burst { 261_696 } else { 65_424 };
+                        let end = (off + chunk_sz).min(data.len());
+                        let chunk = Bytes::copy_from_slice(&data[off..end]);
+                        let clen = chunk.len();
+                        off = end;
+                        bytes_sent.fetch_add(clen as u64, Ordering::Relaxed);
+                        if tokio::time::timeout(
+                            Duration::from_secs(30),
+                            tx.send(Ok(Frame::data(chunk))),
+                        )
+                        .await
+                        .is_err()
+                        {
+                            st_clone.sessions.remove(&sid);
+                            st_clone.session_meta.remove(&sid);
+                            return;
+                        }
+                        if first_seg_burst {
+                            first_seg_burst = false;
                             continue;
                         }
-                    }
-                    if let Ok(data) = tokio::fs::read(ram_dir.join(&seg)).await {
-                        if !data.is_empty() {
-                            if let Some(seq) = seq_opt {
-                                last_sent_seq = Some(seq);
-                            }
-                            bytes_sent.fetch_add(data.len() as u64, Ordering::Relaxed);
-                            if tx.send(Ok(Frame::data(Bytes::from(data)))).await.is_err() {
-                                st_clone.sessions.remove(&sid);
-                                st_clone.session_meta.remove(&sid);
-                                return;
+                        if is_latest && seg_bps > 0.0 {
+                            let slice_dur = (clen as f64 / seg_bps) * 0.92;
+                            seg_clock += Duration::from_secs_f64(slice_dur);
+                            let now = Instant::now();
+                            if seg_clock > now {
+                                let wait = (seg_clock - now).min(Duration::from_millis(80));
+                                if wait >= Duration::from_millis(5) {
+                                    tokio::select! {
+                                        _ = cancel.notified() => {
+                                            st_clone.sessions.remove(&sid);
+                                            st_clone.session_meta.remove(&sid);
+                                            return;
+                                        }
+                                        _ = tokio::time::sleep(wait) => {}
+                                    }
+                                }
                             }
                         }
                     }
+                    sent_any = true;
+                }
+                let poll_ms = if sent_any { 20 } else { 100 };
+                tokio::select! {
+                    _ = cancel.notified() => break,
+                    _ = tokio::time::sleep(Duration::from_millis(poll_ms)) => {}
                 }
             }
             st_clone.sessions.remove(&sid);
@@ -1075,8 +1169,10 @@ async fn serve_mpegts(
         return Response::builder()
             .status(StatusCode::OK)
             .header(CONTENT_TYPE, "video/mp2t")
-            .header(CACHE_CONTROL, "no-store, no-cache")
-            .header(CONNECTION, "keep-alive")
+            .header(CACHE_CONTROL, "no-store, no-cache, must-revalidate")
+            .header("Pragma", "no-cache")
+            .header("Accept-Ranges", "none")
+            .header("X-Content-Type-Options", "nosniff")
             .header("Access-Control-Allow-Origin", "*")
             .body(BoxBody::new(StreamBody::new(stream)))
             .unwrap();
@@ -1086,22 +1182,7 @@ async fn serve_mpegts(
         return resp_with_status(StatusCode::SERVICE_UNAVAILABLE, "text/plain", "Channel unavailable");
     };
 
-    ch.wake();
-    ch.nwaiters.fetch_add(1, Ordering::Relaxed);
-
-    // Wait up to 8s for initial PSI/ring data to arrive after wake
-    let wait_deadline = Instant::now() + Duration::from_secs(8);
-    loop {
-        let ready = {
-            let st = ch.inner.lock();
-            st.ts.wpos > 0 && (st.ts.has_psi() || st.ts.wpos >= (TS * 64) as u64)
-        };
-        if ready || Instant::now() >= wait_deadline {
-            break;
-        }
-        let _ = tokio::time::timeout(Duration::from_millis(250), ch.data_notify.notified()).await;
-    }
-    ch.nwaiters.fetch_sub(1, Ordering::Relaxed);
+    let was_idle = ch.wake();
 
     let sid = next_session_id();
     let cancel = Arc::new(tokio::sync::Notify::new());
@@ -1150,71 +1231,113 @@ async fn serve_mpegts(
             sid,
         };
 
-        // Compute optimal instant-open start position from keyframe index + CC-aligned PAT/PMT prefix
-        let mut rpos: u64;
-        let mut init_buf = Vec::with_capacity(64 * 1024);
+        // 1. Wait for first keyframe + PAT/PMT (exact astrika behavior: instant Notify wake-up!)
+        let wait_start = Instant::now();
+        let kf_wait_ms = if ch.is_cluster {
+            2000
+        } else if was_idle {
+            10_000
+        } else {
+            3500
+        };
+        let kf_deadline = wait_start + Duration::from_millis(kf_wait_ms);
+        loop {
+            let ready = {
+                let st = ch.inner.lock();
+                if st.ts.kf_cnt > 0 && st.ts.has_psi() {
+                    true
+                } else if ch.is_cluster {
+                    let el = wait_start.elapsed();
+                    (st.ts.has_psi() && st.ts.wpos > 0 && el >= Duration::from_millis(150))
+                        || (st.ts.wpos >= (TS * 8) as u64 && el >= Duration::from_millis(350))
+                } else {
+                    false
+                }
+            };
+            if ready || Instant::now() >= kf_deadline || !ch.alive.load(Ordering::Acquire) {
+                break;
+            }
+            let rem = kf_deadline.saturating_duration_since(Instant::now());
+            tokio::select! {
+                _ = ch.data_notify.notified() => {},
+                _ = cancel.notified() => return,
+                _ = tokio::time::sleep(rem.min(Duration::from_millis(120))) => {},
+            }
+        }
+
+        // 2. Pick keyframe-aligned start position & emit CC-aligned PAT/PMT prefix first
+        let mut pos: u64;
+        let prefix: Vec<u8>;
         {
             let mut st = ch.inner.lock();
             let now_s = ch.now_s();
             st.last_client_act = now_s;
-            let start = st.ts.pick_start(now_s);
-            let pfx = st.ts.client_prefix(start);
-            init_buf.extend_from_slice(&pfx);
-            let wpos = st.ts.wpos;
-            if wpos > start {
-                let burst_end = wpos;
-                st.ts.ring_copy_into(&mut init_buf, start, burst_end);
-                rpos = burst_end;
+            if ch.is_cluster && st.ts.wpos > 0 && st.ts.wpos - st.ts.ring_low() <= 256 * 1024 {
+                pos = st.ts.ring_low();
             } else {
-                rpos = wpos;
+                pos = st.ts.pick_start(now_s);
             }
+            prefix = st.ts.client_prefix(pos);
         }
-        if !init_buf.is_empty() {
-            bytes_sent.fetch_add(init_buf.len() as u64, Ordering::Relaxed);
-            if tx.send(Ok(Frame::data(Bytes::from(init_buf)))).await.is_err() {
+        if !prefix.is_empty() {
+            bytes_sent.fetch_add(prefix.len() as u64, Ordering::Relaxed);
+            if tx.send(Ok(Frame::data(Bytes::from(prefix)))).await.is_err() {
                 return;
             }
         }
 
-        let mut chunk = Vec::with_capacity(64 * 1024);
+        // 3. Stream TS bytes continuously in clean 128 KB chunks with 30s backpressure timeout (exact astrika!)
         loop {
-            chunk.clear();
-            {
+            if !ch.alive.load(Ordering::Acquire) {
+                return;
+            }
+            let (chunk, jump_prefix) = {
                 let mut st = ch.inner.lock();
-                if st.mode == InputMode::Idle {
-                    break;
+                if st.mode == InputMode::Idle || st.ts.rcap() == 0 {
+                    return;
                 }
                 let now_s = ch.now_s();
                 st.last_client_act = now_s;
                 let lo = st.ts.ring_low();
-                if rpos < lo {
-                    // Client fell behind ring; jump cleanly to newest keyframe + CC-aligned PSI prefix
-                    rpos = st.ts.pick_start(now_s);
-                    let pfx = st.ts.client_prefix(rpos);
-                    chunk.extend_from_slice(&pfx);
+                let mut jp = None;
+                if pos < lo {
+                    pos = st.ts.pick_start(now_s);
+                    jp = Some(st.ts.client_prefix(pos));
                 }
-                let wpos = st.ts.wpos;
-                if wpos > rpos {
-                    let take_end = wpos.min(rpos + 256 * 1024);
-                    st.ts.ring_copy_into(&mut chunk, rpos, take_end);
-                    rpos = take_end;
-                }
-            }
-            if !chunk.is_empty() {
-                let data = Bytes::copy_from_slice(&chunk);
-                bytes_sent.fetch_add(data.len() as u64, Ordering::Relaxed);
-                if tx.send(Ok(Frame::data(data))).await.is_err() {
-                    return;
-                }
-                continue;
-            }
-            tokio::select! {
-                _ = cancel.notified() => return,
-                _ = tokio::time::timeout(Duration::from_secs(2), ch.data_notify.notified()) => {
-                    if !ch.alive.load(Ordering::Acquire) {
+                let c = st.ts.ring_read_chunk(pos, 128 * 1024);
+                pos += c.len() as u64;
+                (c, jp)
+            };
+            if let Some(pre) = jump_prefix {
+                if !pre.is_empty() {
+                    bytes_sent.fetch_add(pre.len() as u64, Ordering::Relaxed);
+                    if tokio::time::timeout(
+                        Duration::from_secs(30),
+                        tx.send(Ok(Frame::data(Bytes::from(pre)))),
+                    )
+                    .await
+                    .is_err()
+                    {
                         return;
                     }
                 }
+            }
+            if !chunk.is_empty() {
+                bytes_sent.fetch_add(chunk.len() as u64, Ordering::Relaxed);
+                match tokio::time::timeout(
+                    Duration::from_secs(30),
+                    tx.send(Ok(Frame::data(Bytes::from(chunk)))),
+                )
+                .await
+                {
+                    Ok(Ok(())) => continue,
+                    _ => return,
+                }
+            }
+            tokio::select! {
+                _ = ch.data_notify.notified() => {},
+                _ = cancel.notified() => return,
+                _ = tokio::time::sleep(Duration::from_millis(80)) => {},
             }
         }
     });
@@ -1223,8 +1346,10 @@ async fn serve_mpegts(
     Response::builder()
         .status(StatusCode::OK)
         .header(CONTENT_TYPE, "video/mp2t")
-        .header(CACHE_CONTROL, "no-store, no-cache")
-        .header(CONNECTION, "keep-alive")
+        .header(CACHE_CONTROL, "no-store, no-cache, must-revalidate")
+        .header("Pragma", "no-cache")
+        .header("Accept-Ranges", "none")
+        .header("X-Content-Type-Options", "nosniff")
         .header("Access-Control-Allow-Origin", "*")
         .body(BoxBody::new(StreamBody::new(stream)))
         .unwrap()
@@ -1242,7 +1367,7 @@ fn tokio_stream_from_rx(
 async fn serve_hls_playlist(
     state: Arc<AppState>,
     stream_cfg: StreamConfig,
-    req: &Request<Incoming>,
+    _req: &Request<Incoming>,
     seg_prefix: &str,
     query_suffix: &str,
 ) -> Response<BoxBody> {
@@ -1252,14 +1377,24 @@ async fn serve_hls_playlist(
         };
         ff.touch_client();
         let m3u8_path = ff.ram_dir.join("index.m3u8");
-        let wait_deadline = Instant::now() + Duration::from_secs(8);
+        // Match 5a9989f ensure_ondemand_ready(for_hls=True): wait for >= 2 segments so players
+        // never stall right after segment 1 on on-demand FFmpeg / DRM streams.
+        let wait_deadline = Instant::now() + Duration::from_secs(12);
         let mut loaded_txt: Option<String> = None;
         loop {
+            ff.touch_client();
             if let Ok(txt) = tokio::fs::read_to_string(&m3u8_path).await {
-                if txt.lines().any(|l| {
-                    let t = l.trim();
-                    !t.is_empty() && !t.starts_with('#')
-                }) {
+                let seg_count = txt
+                    .lines()
+                    .filter(|l| {
+                        let t = l.trim();
+                        !t.is_empty() && !t.starts_with('#')
+                    })
+                    .count();
+                let now = Instant::now();
+                if seg_count >= 2
+                    || (seg_count >= 1 && now + Duration::from_millis(1500) >= wait_deadline)
+                {
                     loaded_txt = Some(txt);
                     break;
                 }
@@ -1267,7 +1402,7 @@ async fn serve_hls_playlist(
             if Instant::now() >= wait_deadline {
                 break;
             }
-            tokio::time::sleep(Duration::from_millis(250)).await;
+            tokio::time::sleep(Duration::from_millis(200)).await;
         }
         match loaded_txt {
             Some(txt) => {
@@ -1288,7 +1423,7 @@ async fn serve_hls_playlist(
                 return Response::builder()
                     .status(StatusCode::OK)
                     .header(CONTENT_TYPE, "application/vnd.apple.mpegurl")
-                    .header(CACHE_CONTROL, "no-cache, no-store")
+                    .header(CACHE_CONTROL, "no-store, no-cache, must-revalidate")
                     .header("Access-Control-Allow-Origin", "*")
                     .body(full_body(out))
                     .unwrap();
@@ -1303,23 +1438,52 @@ async fn serve_hls_playlist(
         return resp_with_status(StatusCode::SERVICE_UNAVAILABLE, "text/plain", "Channel unavailable");
     };
 
-    ch.wake();
+    let was_idle = ch.wake();
+    let now_s = ch.now_s();
     {
         let mut st = ch.inner.lock();
-        st.hls_last_req = ch.now_s();
-        st.last_client_act = ch.now_s();
+        st.hls_last_req = now_s;
+        st.last_client_act = now_s;
+        if !st.hls_on {
+            crate::channel::hls_out_activate(&mut st, ch.seg_target, ch.seg_keep, now_s);
+        }
     }
 
+    // Exact 5a9989f readiness: require >= 3 segments on normal streams (or >= 2 full segments on
+    // >=5s long-GOP 4K streams like BOXRemast) so TiviMate / ExoPlayer / VLC never stall or reload.
+    let target_segs = 3usize;
+    let wait_secs = if was_idle {
+        (ch.seg_target * 4.0 + 7.0).max(18.0)
+    } else {
+        ch.seg_target * 2.5 + 4.0
+    };
+    let wait_start = Instant::now();
+    let deadline = wait_start + Duration::from_secs_f64(wait_secs);
     ch.nwaiters.fetch_add(1, Ordering::Relaxed);
-    let wait_deadline = Instant::now() + Duration::from_secs(8);
-    let mut rendered = ch.render_hls_playlist(seg_prefix, query_suffix);
-    while rendered.is_none() && Instant::now() < wait_deadline {
-        let _ = tokio::time::timeout(Duration::from_millis(250), ch.seg_notify.notified()).await;
-        rendered = ch.render_hls_playlist(seg_prefix, query_suffix);
+    loop {
+        let (nsegs, first_dur) = {
+            let st = ch.inner.lock();
+            (st.segs.len(), st.segs.front().map(|s| s.dur).unwrap_or(0.0))
+        };
+        let now = Instant::now();
+        if nsegs >= target_segs
+            || (nsegs >= 2 && first_dur >= 5.0)
+            || (nsegs >= 1 && now + Duration::from_millis(1500) >= deadline)
+        {
+            break;
+        }
+        if now >= deadline || !ch.alive.load(Ordering::Acquire) {
+            break;
+        }
+        let rem = deadline.saturating_duration_since(now);
+        tokio::select! {
+            _ = ch.seg_notify.notified() => {},
+            _ = tokio::time::sleep(rem.min(Duration::from_millis(200))) => {},
+        }
     }
     ch.nwaiters.fetch_sub(1, Ordering::Relaxed);
 
-    let Some((pl, etag)) = rendered else {
+    let Some((pl, _etag)) = ch.render_hls_playlist(seg_prefix, query_suffix) else {
         return resp_with_status(
             StatusCode::SERVICE_UNAVAILABLE,
             "text/plain",
@@ -1327,29 +1491,16 @@ async fn serve_hls_playlist(
         );
     };
 
-    if !etag.is_empty() {
-        if let Some(inm) = req.headers().get(IF_NONE_MATCH).and_then(|v| v.to_str().ok()) {
-            if inm.trim() == etag {
-                return Response::builder()
-                    .status(StatusCode::NOT_MODIFIED)
-                    .header(ETAG, etag)
-                    .header("Access-Control-Allow-Origin", "*")
-                    .body(full_body(Bytes::new()))
-                    .unwrap();
-            }
-        }
-    }
-
+    // Match 5a9989f: never emit ETag / 304 Not Modified on live HLS playlists — ExoPlayer / TiviMate
+    // expect a fresh 200 OK #EXTM3U manifest on every poll.
     let pl = state.drm.maybe_inject_hls_key(&stream_cfg.name, pl, query_suffix);
-    let mut b = Response::builder()
+    Response::builder()
         .status(StatusCode::OK)
         .header(CONTENT_TYPE, "application/vnd.apple.mpegurl")
-        .header(CACHE_CONTROL, "no-cache, no-store")
-        .header("Access-Control-Allow-Origin", "*");
-    if !etag.is_empty() && state.drm.get_hlsaes_session(&stream_cfg.name).is_none() {
-        b = b.header(ETAG, etag);
-    }
-    b.body(full_body(pl)).unwrap()
+        .header(CACHE_CONTROL, "no-store, no-cache, must-revalidate")
+        .header("Access-Control-Allow-Origin", "*")
+        .body(full_body(pl))
+        .unwrap()
 }
 
 async fn serve_hls_segment(
@@ -1388,6 +1539,7 @@ async fn serve_hls_segment(
     let Some(ch) = state.channels.get(&stream_cfg.name).map(|e| Arc::clone(e.value())) else {
         return resp_with_status(StatusCode::NOT_FOUND, "text/plain", "Channel unavailable");
     };
+    ch.wake();
     if let Some(seg) = ch.get_segment(seg_name) {
         let body_bytes = state
             .drm
@@ -1397,7 +1549,7 @@ async fn serve_hls_segment(
         return Response::builder()
             .status(StatusCode::OK)
             .header(CONTENT_TYPE, "video/mp2t")
-            .header(CACHE_CONTROL, "public, max-age=15")
+            .header(CACHE_CONTROL, "public, max-age=60")
             .header("Access-Control-Allow-Origin", "*")
             .body(full_body(body_bytes))
             .unwrap();
@@ -1450,9 +1602,9 @@ fn serve_playlist_m3u(
         .unwrap_or_else(|| format!("127.0.0.1:{}", state.cfg.read().http_port));
     let base = format!("http://{}", host_hdr);
     let cfg = state.cfg.read();
-    let is_hls = query
+    let is_hls = !query
         .get("format")
-        .map(|f| f.eq_ignore_ascii_case("hls"))
+        .map(|f| f.eq_ignore_ascii_case("mpegts") || f.eq_ignore_ascii_case("ts"))
         .unwrap_or(false);
 
     let mut out = format!("#EXTM3U x-tvg-url=\"{}/epg.xml\"\n", base);
