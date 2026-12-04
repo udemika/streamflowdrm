@@ -455,6 +455,7 @@ impl Channel {
         }));
     }
 
+    #[allow(dead_code)]
     pub fn ring_mem_bytes(&self) -> u64 {
         let st = self.inner.lock();
         let ring_b = st.ts.rcap() as u64;
@@ -486,7 +487,13 @@ impl Channel {
         } else {
             0
         };
-        let buf_sec: f64 = st.segs.iter().map(|s| s.dur).sum();
+        let buf_sec: f64 = if idle {
+            0.0
+        } else {
+            let sum: f64 = st.segs.iter().map(|s| s.dur.max(0.0)).sum();
+            let rounded = (sum * 10.0).round() / 10.0;
+            if rounded <= 0.0 { 0.0 } else { rounded }
+        };
         let engine_error = if status == "online" || idle {
             String::new()
         } else {
@@ -503,7 +510,7 @@ impl Channel {
             },
             audio_tracks: st.ts.audio_tracks.clone(),
             uptime,
-            buffer_sec: (buf_sec * 10.0).round() / 10.0,
+            buffer_sec: buf_sec,
             engine_error,
             subscribers: nclients,
             idle,
@@ -587,6 +594,7 @@ impl Channel {
         st.idle_reported = false;
         st.last_error = "idle".to_string();
         drop(st);
+        trim_glibc_heap();
         self.data_notify.notify_waiters();
         self.seg_notify.notify_waiters();
     }
@@ -595,6 +603,22 @@ impl Channel {
         self.alive.store(false, Ordering::Release);
         self.sleep();
     }
+}
+
+#[cfg(target_env = "gnu")]
+fn trim_glibc_heap() {
+    extern "C" {
+        fn malloc_trim(pad: libc::size_t) -> libc::c_int;
+    }
+    unsafe {
+        let _ = malloc_trim(0);
+    }
+}
+
+#[cfg(not(target_env = "gnu"))]
+fn trim_glibc_heap() {}
+
+impl Channel {
 
     /// Feed raw TS bytes into channel, update HLS segments & UDP outs, and immediately wake clients.
     pub fn feed_ts(&self, data: &[u8], hls_in: bool) {

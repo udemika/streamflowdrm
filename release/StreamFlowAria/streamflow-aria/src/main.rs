@@ -15,6 +15,25 @@ mod ts;
 use config::{ConfigPaths, DEFAULT_CONFIG_DIR, DEFAULT_DVR_ROOT, DEFAULT_RAM_ROOT, VERSION_STR};
 use std::path::PathBuf;
 
+#[cfg(target_env = "gnu")]
+fn tune_glibc_allocator() {
+    extern "C" {
+        fn mallopt(param: libc::c_int, value: libc::c_int) -> libc::c_int;
+    }
+    const M_TRIM_THRESHOLD: libc::c_int = -1;
+    const M_MMAP_THRESHOLD: libc::c_int = -3;
+    const M_ARENA_MAX: libc::c_int = -8;
+    unsafe {
+        // Large TS rings & HLS segments (>128 KB) use mmap so drop() returns RSS immediately via munmap
+        let _ = mallopt(M_MMAP_THRESHOLD, 128 * 1024);
+        let _ = mallopt(M_TRIM_THRESHOLD, 128 * 1024);
+        let _ = mallopt(M_ARENA_MAX, 2);
+    }
+}
+
+#[cfg(not(target_env = "gnu"))]
+fn tune_glibc_allocator() {}
+
 fn raise_nofile_limit() {
     unsafe {
         let mut rl = libc::rlimit {
@@ -47,6 +66,7 @@ fn print_help() {
 }
 
 fn main() {
+    tune_glibc_allocator();
     let args: Vec<String> = std::env::args().collect();
     let mut port_override: Option<u16> = None;
     let mut config_dir = PathBuf::from(
@@ -102,7 +122,13 @@ fn main() {
     raise_nofile_limit();
     let paths = ConfigPaths::from_dir(&config_dir, &dvr_root, &ram_root);
 
+    let workers = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(2)
+        .clamp(2, 4);
+
     let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(workers)
         .enable_all()
         .thread_name("sf-aria")
         .build()

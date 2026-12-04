@@ -978,12 +978,16 @@
                   <option value="480p" id="i18n_opt_q_sd">480p / 360p (SD)</option>
                 </select>
               </div>
-              <div>
+              <div id="sp_buf_mode_wrap">
                 <label id="i18n_lbl_ram" style="font-size: 11.2px; opacity:0.65; font-weight:700;">RAM Buffer</label>
                 <select id="f_buf_mode" class="sp-line-input">
                   <option value="30s">30s Anti-Freeze</option>
                   <option value="normal">Normal (6s)</option>
                 </select>
+              </div>
+              <div id="sp_astrag_direct_wrap" style="display:none;">
+                <label style="font-size: 11.2px; opacity:0.65; font-weight:700;">RAM Buffer</label>
+                <div style="margin-top:6px; padding:5px 9px; border-radius:6px; font-size:11.2px; font-weight:700; background:rgba(16,185,129,0.12); color:#059669; border:1px solid rgba(16,185,129,0.28);">&#9889; Direct RAM (AstraG — 0 MB SHM)</div>
               </div>
             </div>
             <div style="margin-top: 12px; display:flex; flex-wrap:wrap; gap:14.4px; align-items:end;">
@@ -2554,6 +2558,7 @@ function openStreamEditor(name) {
     document.getElementById('f_quality').value = 'best';
     document.getElementById('f_buf_mode').value = '30s';
     if (document.getElementById('f_engine')) document.getElementById('f_engine').value = 'astrag';
+    syncEngineBufferUi('astrag');
     if (document.getElementById('f_audio_track')) document.getElementById('f_audio_track').value = '0';
     EDIT_INPUTS_ARR = [''];
     document.getElementById('f_user_agent').value = defaultUa;
@@ -2599,8 +2604,11 @@ function openStreamEditor(name) {
     document.getElementById('f_desc').value = s.description || '';
     setEditorMode(s.mode || 'stream');
     document.getElementById('f_quality').value = s.quality || 'best';
-    document.getElementById('f_buf_mode').value = s.buffer_mode || (s.runtime && s.runtime.buffer_mode) || '30s';
-    if (document.getElementById('f_engine')) document.getElementById('f_engine').value = s.engine || (s.runtime && s.runtime.engine) || 'ffmpeg';
+    const rawBufMode = s.buffer_mode || (s.runtime && s.runtime.buffer_mode) || '30s';
+    document.getElementById('f_buf_mode').value = (rawBufMode === 'normal') ? 'normal' : '30s';
+    const loadedEng = s.engine || (s.runtime && s.runtime.engine) || 'ffmpeg';
+    if (document.getElementById('f_engine')) document.getElementById('f_engine').value = loadedEng;
+    syncEngineBufferUi(loadedEng);
     if (document.getElementById('f_audio_track')) document.getElementById('f_audio_track').value = String(s.audio_track !== undefined ? s.audio_track : ((s.runtime && s.runtime.audio_track !== undefined) ? s.runtime.audio_track : '0'));
     EDIT_INPUTS_ARR = (s.inputs && s.inputs.length) ? [...s.inputs] : [];
     const uaVal = s.user_agent || defaultUa;
@@ -2972,7 +2980,16 @@ function toggleEoBtn(btn, mode) {
   btn.classList.add(mode === 'only' ? 'active-only' : 'active-except');
 }
 
+function syncEngineBufferUi(engVal) {
+  const isAstrag = (engVal === 'astrag');
+  const bufWrap = document.getElementById('sp_buf_mode_wrap');
+  const directWrap = document.getElementById('sp_astrag_direct_wrap');
+  if (bufWrap) bufWrap.style.display = isAstrag ? 'none' : '';
+  if (directWrap) directWrap.style.display = isAstrag ? '' : 'none';
+}
+
 async function onPlaybackEngineChange(engVal) {
+  syncEngineBufferUi(engVal);
   if (!EDITING_NAME) return;
   const newUrlEl = document.getElementById('sp_new_url_inp');
   if (newUrlEl && newUrlEl.value.trim()) {

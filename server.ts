@@ -274,17 +274,22 @@ function buildStatusPayload() {
   const uptime = nowSec - startedAtUnix;
   let totalInKbps = 0;
   let totalClients = 0;
+  let shmUsedMb = 0;
 
   const streams = streamsState.map((s) => {
     const profile = computeDualBufferProfile(s.engine, s.buffer_mode);
     const jitter = Math.round(Math.sin(nowSec / 3 + s.name.length) * 140);
     const br = s.enabled ? Math.max(800, (s.base_bitrate_kbps || 6500) + jitter) : 0;
+    const isAstrag = s.engine === 'astrag';
     if (s.enabled) {
       totalInKbps += br;
       totalClients += s.clients || 0;
+      if (!isAstrag) {
+        shmUsedMb += s.buffer_mode === 'normal' ? 12.5 : 36.4;
+      }
     }
-    const targetBuf = profile.targetBufferSec;
-    const curBuf = s.enabled ? targetBuf : 0;
+    const targetBuf = isAstrag ? 0 : profile.targetBufferSec;
+    const curBuf = s.enabled && !isAstrag ? targetBuf : 0;
     return {
       ...s,
       runtime: {
@@ -303,7 +308,7 @@ function buildStatusPayload() {
         audio_track: s.audio_track || '0',
         buffer_sec: curBuf,
         target_buffer_sec: targetBuf,
-        buffer_mode: s.buffer_mode,
+        buffer_mode: isAstrag ? 'direct' : s.buffer_mode,
         engine: s.engine,
         engine_error: false,
         engine_error_msg: '',
@@ -311,6 +316,7 @@ function buildStatusPayload() {
     };
   });
 
+  shmUsedMb = Math.round(shmUsedMb * 10) / 10;
   const inMbps = Math.round((totalInKbps / 1000) * 100) / 100;
   const outMbps = Math.round(inMbps * 1.45 * 100) / 100;
 
@@ -321,18 +327,23 @@ function buildStatusPayload() {
       ts: t,
       cpu: Math.round((7.4 + Math.abs(wave)) * 10) / 10,
       ram: 28.4,
-      shm_mb: 142.8,
+      shm_mb: shmUsedMb,
       in_mbps: Math.max(0, Math.round((inMbps + wave) * 100) / 100),
       out_mbps: Math.max(0, Math.round((outMbps + wave * 1.3) * 100) / 100),
     };
   });
 
   return {
-    version: '5.0.0-rust-astrag-2x-drm',
+    version: '5.0.0-rust-astrag-drm',
     http_port: 8080,
     admin_user: 'admin',
     ui_theme: uiPrefs.theme,
     ui_lang: uiPrefs.lang,
+    cpu_percent: 8.2,
+    ram_percent: 28.4,
+    shm_used_mb: shmUsedMb,
+    dvr_disk_percent: 17.5,
+    dvr_free_gb: 412.6,
     total_in_kbps: totalInKbps,
     total_in_mbps: inMbps,
     total_out_mbps: outMbps,
@@ -342,7 +353,7 @@ function buildStatusPayload() {
       ram_percent: 28.4,
       ram_used_gb: 4.54,
       ram_total_gb: 16.0,
-      shm_used_mb: 142.8,
+      shm_used_mb: shmUsedMb,
       shm_total_mb: 8192.0,
       dvr_free_gb: 412.6,
       dvr_total_gb: 500.0,

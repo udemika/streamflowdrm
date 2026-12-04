@@ -82,7 +82,7 @@ impl SystemMetrics {
         self.prev_net_tx = tx;
         self.prev_net_ts = now;
 
-        // RAM buffer usage (/dev/shm/flustream + in-process Rust channel rings)
+        // External RAM buffer usage (/dev/shm/flustream — FFmpeg only; AstraG stays 0 MB)
         let shm_disk = dir_bytes_shallow(ram_root);
         self.shm_used_mb = (((shm_disk + extra_ram_bytes) as f64 / (1024.0 * 1024.0)) * 10.0).round() / 10.0;
 

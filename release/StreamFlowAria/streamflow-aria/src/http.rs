@@ -416,6 +416,22 @@ impl AppState {
             }
         }
 
+        // Sweep any orphaned/stale directories in /dev/shm/flustream not belonging to an active FFmpeg stream.
+        // AstraG streams run strictly in internal memory and NEVER use /dev/shm/flustream.
+        if let Ok(rd) = std::fs::read_dir(&self.paths.ram_root) {
+            for ent in rd.flatten() {
+                let name = ent.file_name().to_string_lossy().to_string();
+                if !want_ffmpeg.contains(&name) {
+                    let p = ent.path();
+                    if p.is_dir() {
+                        let _ = std::fs::remove_dir_all(&p);
+                    } else {
+                        let _ = std::fs::remove_file(&p);
+                    }
+                }
+            }
+        }
+
         let rm_push: Vec<String> = self
             .pushes
             .iter()
@@ -758,6 +774,7 @@ fn build_status_json(state: &AppState) -> Value {
 
         let first_input = s.inputs.first().cloned().unwrap_or_default();
         let runtime = if !s.enabled {
+            let is_ff = s.uses_ffmpeg();
             json!({
                 "status": "Disabled",
                 "bitrate_kbps": 0,
@@ -770,9 +787,9 @@ fn build_status_json(state: &AppState) -> Value {
                 "audio_tracks": [],
                 "audio_track": s.audio_track,
                 "buffer_sec": 0.0,
-                "target_buffer_sec": if s.buffer_mode == "normal" { 10 } else { 30 },
-                "buffer_mode": s.buffer_mode,
-                "engine": if s.uses_ffmpeg() { "ffmpeg" } else { "astrag" },
+                "target_buffer_sec": if !is_ff { 0 } else if s.buffer_mode == "normal" { 10 } else { 30 },
+                "buffer_mode": if is_ff { s.buffer_mode.as_str() } else { "direct" },
+                "engine": if is_ff { "ffmpeg" } else { "astrag" },
                 "engine_error": false,
                 "engine_error_msg": ""
             })
@@ -855,9 +872,9 @@ fn build_status_json(state: &AppState) -> Value {
                 "codecs": if has_err { format!("ERR: {}", snap.engine_error) } else { snap.codecs },
                 "audio_tracks": snap.audio_tracks,
                 "audio_track": s.audio_track,
-                "buffer_sec": snap.buffer_sec,
-                "target_buffer_sec": if s.buffer_mode == "normal" { 10 } else { 30 },
-                "buffer_mode": s.buffer_mode,
+                "buffer_sec": 0.0,
+                "target_buffer_sec": 0,
+                "buffer_mode": "direct",
                 "engine": "astrag",
                 "engine_error": has_err,
                 "engine_error_msg": snap.engine_error
@@ -875,8 +892,8 @@ fn build_status_json(state: &AppState) -> Value {
                 "audio_tracks": [],
                 "audio_track": s.audio_track,
                 "buffer_sec": 0.0,
-                "target_buffer_sec": 30,
-                "buffer_mode": s.buffer_mode,
+                "target_buffer_sec": 0,
+                "buffer_mode": "direct",
                 "engine": "astrag",
                 "engine_error": s.inputs.is_empty(),
                 "engine_error_msg": if s.inputs.is_empty() { "No inputs" } else { "" }
@@ -1855,10 +1872,14 @@ async fn handle_request(
                 let mut cfg = state.cfg.write();
                 if name == "__all__" || name == "*" {
                     for s in &mut cfg.streams {
-                        s.buffer_mode = mode.clone();
+                        if s.uses_ffmpeg() {
+                            s.buffer_mode = mode.clone();
+                        }
                     }
                 } else if let Some(s) = cfg.streams.iter_mut().find(|s| s.name == name) {
-                    s.buffer_mode = mode.clone();
+                    if s.uses_ffmpeg() {
+                        s.buffer_mode = mode.clone();
+                    }
                 }
             }
             state.persist_config();
@@ -3288,10 +3309,11 @@ pub async fn run_server(
             let mut iv = tokio::time::interval(Duration::from_secs(2));
             loop {
                 iv.tick().await;
-                let ring_bytes: u64 = st.channels.iter().map(|e| e.value().ring_mem_bytes()).sum();
+                // shm_used_mb strictly reflects FFmpeg's external /dev/shm/flustream buffer.
+                // AstraG channels run strictly in internal memory with zero external buffer.
                 let dvr_root = PathBuf::from(&st.cfg.read().dvr_root);
                 let ram_root = st.paths.ram_root.clone();
-                st.metrics.lock().sample(&ram_root, &dvr_root, ring_bytes);
+                st.metrics.lock().sample(&ram_root, &dvr_root, 0);
             }
         });
     }
